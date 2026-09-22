@@ -101,3 +101,50 @@ class TestLEMI120Chain:
         f = create_lemi120_dc_gain_filter("hx")
         assert f.gain == 400000.0
         assert "400 mV/nT" in f.comments.value
+
+    def _warnings(self, action):
+        from loguru import logger
+
+        messages = []
+        handler = logger.add(lambda m: messages.append(str(m)), level="WARNING")
+        try:
+            result = action()
+        finally:
+            logger.remove(handler)
+        return result, messages
+
+    def test_default_chain_is_named(self, tmp_path):
+        """No sensor_type at 1000 Hz: fluxgate chain, and a warning says so"""
+        write_edl(tmp_path, ["240101000000"], n_samples=100)
+        files = sorted(tmp_path.glob("TEST01_*"))
+        run, messages = self._warnings(lambda: read(files, sample_rate=1000.0))
+        names = [f.name for f in run.hx.channel_metadata.filters]
+        assert names == ["uoa_bartington_hx"]
+        assert any(
+            "1000 Hz read with the Bartington fluxgate chain" in m for m in messages
+        )
+
+    def test_fluxgate_rate_is_quiet(self, tmp_path):
+        """No sensor_type at 10 Hz, a fluxgate rate: no warning"""
+        write_edl(tmp_path, ["240101000000"], n_samples=100)
+        files = sorted(tmp_path.glob("TEST01_*"))
+        for kwargs in ({}, {"sensor_type": "bartington"}):
+            _, messages = self._warnings(
+                lambda: read(files, sample_rate=10.0, **kwargs)
+            )
+            assert not any("fluxgate chain" in m for m in messages)
+
+    def test_lemi120_chain(self, tmp_path):
+        """lemi120 puts the coil response ahead of the gain, nanoTesla to microVolt"""
+        write_edl(tmp_path, ["240101000000"], n_samples=100)
+        rsp = write_rsp(tmp_path / "l120n.rsp")
+        run = read(
+            sorted(tmp_path.glob("TEST01_*")),
+            sample_rate=1000.0,
+            sensor_type="lemi120",
+            **{f"calibration_fn_{c}": rsp for c in ("bx", "by", "bz")},
+        )
+        response = run.hx.channel_response
+        assert response.names == ["lemi_120_hx_response", "lemi120_dc_gain_hx"]
+        assert response.units_in == "nanoTesla"
+        assert response.units_out == "microVolt"

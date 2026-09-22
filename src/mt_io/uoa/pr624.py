@@ -847,7 +847,10 @@ class UoAReader:
 
     :param data_path: Path to data directory or file
     :type data_path: str or Path
-    :param sensor_type: 'bartington' or 'lemi120' (default: 'bartington')
+    :param sensor_type: 'bartington' or 'lemi120' (default: 'bartington').
+     A rate of 100 Hz or more read with the Bartington fluxgate chain is
+     warned about, as UoA recorded coils at 500 and 1000 Hz and fluxgates
+     at 10 Hz
     :type sensor_type: str, optional
     :param kwargs: Additional parameters (see below)
     :type kwargs: dict
@@ -1087,6 +1090,9 @@ class UoAReader:
                 + ". Use UoACollection to split them into runs."
             )
 
+        if any(channel in channel_data for channel in ("BX", "BY", "BZ")):
+            self._check_sensor_type()
+
         if self.decimate_to:
             ratio = self.sample_rate / float(self.decimate_to)
             if ratio < 1 or abs(ratio - round(ratio)) > 1e-9:
@@ -1191,6 +1197,23 @@ class UoAReader:
             station_metadata=station_meta,
             run_metadata=run_meta,
         )
+
+    def _check_sensor_type(self) -> None:
+        """
+        Warn when the magnetic chain may not be the sensors recorded.
+
+        A LEMI-120 record read with the fluxgate chain comes out 2800 times
+        too large (400,000 against 142.857 uV/nT) and without the coil
+        response, with nothing else to show it.
+        """
+        if self.sensor_type == "bartington" and self.sample_rate >= 100:
+            self.logger.warning(
+                f"{self.sample_rate:g} Hz read with the Bartington fluxgate chain; "
+                "UoA recorded coils at 500 and 1000 Hz. A LEMI-120 record read this "
+                "way is 2800 times too large and has no coil response. Pass "
+                "sensor_type='lemi120' and the calibration_fn_b* files for "
+                "induction coils."
+            )
 
     def _create_magnetic_filters(self, component: str) -> Optional[ChannelResponse]:
         """
