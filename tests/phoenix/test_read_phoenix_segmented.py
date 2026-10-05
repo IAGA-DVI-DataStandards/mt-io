@@ -362,24 +362,24 @@ def expected_filter_names():
     """Expected filter names by channel."""
     return {
         "0": [
-            "mtu-5c_rmt03_10128_h2_10000hz_lowpass",
-            "v_to_mv",
             "mtu-5c_rmt03_10128_101",
+            "mv_to_v",
+            "mtu-5c_rmt03_10128_h2_10000hz_lowpass",
         ],
         "1": [
-            "mtu-5c_rmt03_10128_e1_10000hz_lowpass",
-            "v_to_mv",
             "dipole_100m",
+            "mv_to_v",
+            "mtu-5c_rmt03_10128_e1_10000hz_lowpass",
         ],
         "2": [
-            "mtu-5c_rmt03_10128_h1_10000hz_lowpass",
-            "v_to_mv",
             "mtu-5c_rmt03_10128_101",
+            "mv_to_v",
+            "mtu-5c_rmt03_10128_h1_10000hz_lowpass",
         ],
         "4": [
-            "mtu-5c_rmt03_10128_e2_10000hz_lowpass",
-            "v_to_mv",
             "dipole_100m",
+            "mv_to_v",
+            "mtu-5c_rmt03_10128_e2_10000hz_lowpass",
         ],
     }
 
@@ -585,7 +585,7 @@ class TestPhoenixSegmentedReader:
 
         # Test channel response
         assert len(ch_ts.channel_response.filters_list) == 2
-        assert ch_ts.channel_response.filters_list[0].frequencies.shape == (69,)
+        assert ch_ts.channel_response.filters_list[1].frequencies.shape == (69,)
 
         # Test timeseries size
         assert ch_ts.ts.size == 48000

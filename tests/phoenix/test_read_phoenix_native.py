@@ -499,9 +499,9 @@ class TestPhoenixNativeReaderChannelTS:
         assert len(filters) == 3
 
         expected_filter_names = [
-            "mtu-5c_rmt03_10128_h2_10000hz_lowpass",
-            "v_to_mv",
             {"mtu-5c_rmt03_10128_101", "coil_101_response"},
+            "mv_to_v",
+            "mtu-5c_rmt03_10128_h2_10000hz_lowpass",
         ]
 
         for filt, expected_name in zip(filters, expected_filter_names):
@@ -516,7 +516,7 @@ class TestPhoenixNativeReaderChannelTS:
         ch_ts = phoenix_reader_channel_0.to_channel_ts(rxcal_fn=rxcal_file)
 
         assert len(ch_ts.channel_response.filters_list) == 2
-        assert ch_ts.channel_response.filters_list[0].frequencies.shape == (69,)
+        assert ch_ts.channel_response.filters_list[1].frequencies.shape == (69,)
 
     @pytest.mark.skipif(not has_test_data, reason="mth5_test_data not available")
     def test_to_channel_ts_multi_channel(self, phoenix_reader, rxcal_file, channel_id):

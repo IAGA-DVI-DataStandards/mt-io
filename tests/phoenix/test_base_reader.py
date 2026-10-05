@@ -379,15 +379,17 @@ class TestTSReaderBaseMetadataProperties:
 class TestTSReaderBaseFilterMethods:
     """Test filter creation methods."""
 
-    def test_get_v_to_mv_filter(self, sample_ts_reader):
-        """Test voltage to millivolt filter creation."""
+    def test_get_mv_to_v_filter(self, sample_ts_reader):
+        """Test millivolt to volt filter creation."""
         reader = sample_ts_reader
 
-        filter_obj = reader.get_v_to_mv_filter()
+        filter_obj = reader.get_mv_to_v_filter()
 
         assert isinstance(filter_obj, CoefficientFilter)
-        assert filter_obj.gain == 1000.0
-        assert filter_obj.name == "v_to_mv"
+        assert filter_obj.gain == 1e-3
+        assert filter_obj.name == "mv_to_v"
+        assert filter_obj.units_in == "milliVolt"
+        assert filter_obj.units_out == "Volt"
 
     def test_get_dipole_filter_none(self, sample_ts_reader):
         """Test dipole filter returns None (default implementation)."""
@@ -708,7 +710,7 @@ class TestTSReaderBaseCompatibility:
             "get_config_object",
             "get_lowpass_filter_name",
             "get_dipole_filter",
-            "get_v_to_mv_filter",
+            "get_mv_to_v_filter",
             "get_channel_response",
             "get_receiver_lowpass_filter",
             "get_sensor_filter",

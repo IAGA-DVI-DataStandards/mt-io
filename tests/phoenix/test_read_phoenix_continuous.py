@@ -476,9 +476,9 @@ class TestChannelTimeSeriesConversion:
         if channel_id in ["0", "2"]:  # Magnetic channels
             assert len(filters) == 3
             expected_filter_names = [
-                f"mtu-5c_rmt03_10128_h{2 if channel_id == '0' else 1}_10000hz_lowpass",
-                "v_to_mv",
                 "mtu-5c_rmt03_10128_101",  # Both magnetic channels use mtu-5c_rmt03_10128_101
+                "mv_to_v",
+                f"mtu-5c_rmt03_10128_h{2 if channel_id == '0' else 1}_10000hz_lowpass",
             ]
         else:  # Electric channels
             # Electric channels might have different filter structures

@@ -294,8 +294,9 @@ class PhoenixCalibration:
                 ch_fap.units_out = "Volt"
 
             if "sensor" in self.obj.file_type:
-                ch_fap.units_in = "milliVolt"
-                ch_fap.units_out = "nanoTesla"
+                # the coil gives millivolts for a field in nanotesla
+                ch_fap.units_in = "nanoTesla"
+                ch_fap.units_out = "milliVolt"
                 setattr(self, comp, ch_fap)
 
             else:

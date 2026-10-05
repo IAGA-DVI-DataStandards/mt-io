@@ -305,9 +305,9 @@ def mock_channel_metadata():
             "data_quality.rating.value": None,
             "filter.applied": [True, True, True],
             "filter.name": [
-                "mtu-5c_rmt03_10128_h2_10000hz_lowpass",
-                "v_to_mv",
                 "coil_0_response",
+                "mv_to_v",
+                "mtu-5c_rmt03_10128_h2_10000hz_lowpass",
             ],
             "location.elevation": 140.10263061523438,
             "location.latitude": 43.69625473022461,
@@ -786,9 +786,9 @@ class TestDecimatedContinuousReaderChannelTS:
         # Mock the filters to match the expected structure from real test
         mock_filters = []
         expected_filter_names = [
-            "mtu-5c_rmt03_10128_h2_10000hz_lowpass",
-            "v_to_mv",
             "coil_0_response",
+            "mv_to_v",
+            "mtu-5c_rmt03_10128_h2_10000hz_lowpass",
         ]
 
         # Create mock AppliedFilter objects

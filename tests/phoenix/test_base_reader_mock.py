@@ -527,15 +527,15 @@ class TestTSReaderBaseMetadataObjects:
 class TestTSReaderBaseFilterMethods:
     """Test filter creation methods."""
 
-    def test_get_v_to_mv_filter(self, ts_reader_mock_files):
-        """Test voltage to millivolt filter creation."""
+    def test_get_mv_to_v_filter(self, ts_reader_mock_files):
+        """Test millivolt to volt filter creation."""
         reader = ts_reader_mock_files
 
         with patch("mt_io.phoenix.readers.base.CoefficientFilter") as mock_filter:
             mock_filter_obj = MagicMock()
             mock_filter.return_value = mock_filter_obj
 
-            filter_obj = reader.get_v_to_mv_filter()
+            filter_obj = reader.get_mv_to_v_filter()
 
             assert filter_obj == mock_filter_obj
             mock_filter.assert_called_once()
@@ -929,7 +929,7 @@ class TestTSReaderBaseCompatibility:
             "get_config_object",
             "get_lowpass_filter_name",
             "get_dipole_filter",
-            "get_v_to_mv_filter",
+            "get_mv_to_v_filter",
             "get_channel_response",
             "get_receiver_lowpass_filter",
             "get_sensor_filter",
@@ -954,12 +954,12 @@ class TestTSReaderBaseCompatibility:
         assert isinstance(reader.sequence_list, list)
 
         # Test filter returns
-        with patch.object(reader, "get_v_to_mv_filter") as mock_v_to_mv:
+        with patch.object(reader, "get_mv_to_v_filter") as mock_mv_to_v:
             mock_filter = MagicMock()
-            mock_v_to_mv.return_value = mock_filter
+            mock_mv_to_v.return_value = mock_filter
 
-            v_to_mv = reader.get_v_to_mv_filter()
-            assert v_to_mv == mock_filter
+            mv_to_v = reader.get_mv_to_v_filter()
+            assert mv_to_v == mock_filter
 
         # Test dipole filter with mocking
         with patch.object(reader, "get_dipole_filter", return_value=None):

@@ -356,19 +356,20 @@ class PhoenixReceiverMetadata:
             c.units = "V"
             c.time_period.start = self.obj.start
             c.time_period.end = self.obj.stop
+            # stages from the field to the recorded volts
             c.filters = [
                 AppliedFilter(  # type: ignore[call-arg]
-                    name=f"{self.lp_filter_base_name}_{ch.tag}_{int(ch.lp)}hz_lowpass",
+                    name=f"dipole_{int(c.dipole_length)}m",
                     applied=True,
                     stage=1,
                 ),
                 AppliedFilter(  # type: ignore[call-arg]
-                    name="v_to_mv",
+                    name="mv_to_v",
                     applied=True,
                     stage=2,
                 ),
                 AppliedFilter(  # type: ignore[call-arg]
-                    name=f"dipole_{int(c.dipole_length)}m",
+                    name=f"{self.lp_filter_base_name}_{ch.tag}_{int(ch.lp)}hz_lowpass",
                     applied=True,
                     stage=3,
                 ),
@@ -423,31 +424,33 @@ class PhoenixReceiverMetadata:
                         f"channel '{ch.tag}'."
                     )
 
-            # low pass filter of the receiver
-            c.filters = [
-                AppliedFilter(  # type: ignore[call-arg]
-                    name=f"{self.lp_filter_base_name}_{ch.tag}_{int(ch.lp)}hz_lowpass",
-                    applied=True,
-                    stage=1,
-                ),
-                AppliedFilter(  # type: ignore[call-arg]
-                    name="v_to_mv",
-                    applied=True,
-                    stage=2,
-                ),
-            ]
+            # stages from the field to the recorded volts: the coil
+            # response, then millivolts to volts, then the receiver low pass
+            c.filters = []
             # Add coil response filter using the raw serial value
             if hasattr(ch, "serial") and ch.serial is not None:
                 c.filters.append(
                     AppliedFilter(
                         name=f"{self.lp_filter_base_name}_{ch.serial}",
                         applied=True,
-                        stage=3,
+                        stage=1,
                         comments=Comment(
                             author="", time_stamp="1980-01-01T00:00:00+00:00", value=""
                         ),
                     )
                 )
+            c.filters += [
+                AppliedFilter(  # type: ignore[call-arg]
+                    name="mv_to_v",
+                    applied=True,
+                    stage=len(c.filters) + 1,
+                ),
+                AppliedFilter(  # type: ignore[call-arg]
+                    name=f"{self.lp_filter_base_name}_{ch.tag}_{int(ch.lp)}hz_lowpass",
+                    applied=True,
+                    stage=len(c.filters) + 2,
+                ),
+            ]
 
         return c
 

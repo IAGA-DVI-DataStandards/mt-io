@@ -306,8 +306,8 @@ class TestPhoenixCalibrationMethods:
         assert hasattr(cal, "e1")
         e1_filter = getattr(cal, "e1")
         assert isinstance(e1_filter, FrequencyResponseTableFilter)
-        assert e1_filter.units_in == "milliVolt"
-        assert e1_filter.units_out == "nanoTesla"
+        assert e1_filter.units_in == "nanoTesla"
+        assert e1_filter.units_out == "milliVolt"
 
 
 class TestPhoenixCalibrationChannels:
