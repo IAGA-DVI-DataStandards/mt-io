@@ -205,3 +205,61 @@ class TestMagneticChain:
         cal = PhoenixCalibration(write_scal(tmp_path / "50001_5F5E1000.scal.json"))
         assert cal.h1.units_in == "nanoTesla"
         assert cal.h1.units_out == "milliVolt"
+
+
+class TestCoilResponse:
+    def test_scal_fn_adds_the_coil_first(self, station, tmp_path):
+        """With scal_fn the coil table leads the chain, named for the coil"""
+        scal = write_scal(tmp_path / "50001_5F5E1000.scal.json")
+        ch = read_phoenix(station["h1"], rxcal_fn=station["rxcal"], scal_fn=scal)
+        response = ch.channel_response
+        assert response.names[0] == f"coil_{COIL}_response"
+        assert response.names[1:] == ["mv_to_v", ch.channel_metadata.filters[2].name]
+        assert response.units_in == "nanoTesla"
+        assert response.units_out == "Volt"
+        gain = np.abs(response.complex_response(np.array([1.0])))[0]
+        assert gain == pytest.approx(COIL_GAIN * 1e-3, rel=1e-6)
+
+    def test_metadata_names_every_stage_built(self, station, tmp_path):
+        """Each filter the channel metadata lists is in the response"""
+        scal = write_scal(tmp_path / "50001_5F5E1000.scal.json")
+        ch = read_phoenix(station["h1"], rxcal_fn=station["rxcal"], scal_fn=scal)
+        assert [f.name for f in ch.channel_metadata.filters] == (
+            ch.channel_response.names
+        )
+
+    def test_calibrated_channel_in_nanotesla(self, station, tmp_path):
+        """Removing the response gives nanoTesla, divided by the coil gain"""
+        scal = write_scal(tmp_path / "50001_5F5E1000.scal.json")
+        ch = read_phoenix(station["h1"], rxcal_fn=station["rxcal"], scal_fn=scal)
+        calibrated = ch.remove_instrument_response()
+        assert calibrated.channel_metadata.units == "nanoTesla"
+        ratio = calibrated.ts.std() / ch.ts.std()
+        assert ratio == pytest.approx(1 / (COIL_GAIN * 1e-3), rel=1e-3)
+
+    def test_table_named_for_the_coil(self, tmp_path):
+        """The scal table is named for the coil, not the receiver it was on"""
+        cal = PhoenixCalibration(write_scal(tmp_path / "50001_5F5E1000.scal.json"))
+        assert cal.h1.name == f"coil_{COIL}_response"
+
+    def test_table_under_another_tag(self, station, tmp_path):
+        """A coil calibrated on another channel's input is still found"""
+        scal = write_scal(tmp_path / "50001_5F5E1000.scal.json")
+        raw = json.loads(scal.read_text())
+        raw["cal_data"][0]["tag"] = "H2"
+        scal.write_text(json.dumps(raw))
+        ch = read_phoenix(station["h1"], scal_fn=scal)
+        assert ch.channel_response.names[0] == f"coil_{COIL}_response"
+
+    def test_file_of_another_coil_warns(self, station, tmp_path):
+        """A scal file of another coil is named in a warning"""
+        from loguru import logger
+
+        scal = write_scal(tmp_path / "50002_5F5E1000.scal.json", serial=50002)
+        messages = []
+        handler = logger.add(lambda m: messages.append(str(m)), level="WARNING")
+        try:
+            read_phoenix(station["h1"], scal_fn=scal)
+        finally:
+            logger.remove(handler)
+        assert any("coil 50002" in m and f"coil {COIL}" in m for m in messages)

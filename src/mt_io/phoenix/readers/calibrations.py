@@ -218,8 +218,10 @@ class PhoenixCalibration:
         """
         Generate a sensor filter name for a specific sensor.
 
-        Creates a standardized filter name for sensor calibration filters
-        in the format: {base_filter_name}_{sensor}
+        A coil is named for its own serial, in the format
+        coil_{sensor}_response. The receiver in the file is the one the
+        coil was calibrated on, not the one that recorded with it, so it is
+        left out of the name.
 
         Parameters
         ----------
@@ -234,10 +236,10 @@ class PhoenixCalibration:
         Examples
         --------
         >>> cal = PhoenixCalibration("calibration.json")
-        >>> cal.get_filter_sensor_name("sensor123")
-        'mtu-5c_rmt03-j_666_sensor123'
+        >>> cal.get_filter_sensor_name("50001")
+        'coil_50001_response'
         """
-        return f"{self.base_filter_name}_{sensor}".lower()
+        return f"coil_{sensor}_response".lower()
 
     def read(self, cal_fn: str | Path | None = None) -> None:
         """

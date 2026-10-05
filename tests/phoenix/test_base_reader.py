@@ -433,11 +433,9 @@ class TestTSReaderBaseFilterMethods:
 
         scal_fn = reader.base_dir / "scal.json"
 
-        # This may return None if no sensor calibration exists
-        filter_obj = reader.get_sensor_filter(scal_fn)
-
-        # Should not raise exception, may return None
-        assert filter_obj is None or hasattr(filter_obj, "name")
+        # The sample recording has no sensor calibration beside it
+        with pytest.raises(IOError, match="Could not find file"):
+            reader.get_sensor_filter(scal_fn)
 
     def test_get_channel_response(self, sample_ts_reader):
         """Test getting channel response."""

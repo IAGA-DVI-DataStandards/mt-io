@@ -427,11 +427,12 @@ class PhoenixReceiverMetadata:
             # stages from the field to the recorded volts: the coil
             # response, then millivolts to volts, then the receiver low pass
             c.filters = []
-            # Add coil response filter using the raw serial value
+            # the coil response, named for the coil serial as
+            # PhoenixCalibration names the table of its scal.json
             if hasattr(ch, "serial") and ch.serial is not None:
                 c.filters.append(
                     AppliedFilter(
-                        name=f"{self.lp_filter_base_name}_{ch.serial}",
+                        name=f"coil_{ch.serial}_response",
                         applied=True,
                         stage=1,
                         comments=Comment(

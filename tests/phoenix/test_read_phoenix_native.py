@@ -499,7 +499,7 @@ class TestPhoenixNativeReaderChannelTS:
         assert len(filters) == 3
 
         expected_filter_names = [
-            {"mtu-5c_rmt03_10128_101", "coil_101_response"},
+            "coil_101_response",
             "mv_to_v",
             "mtu-5c_rmt03_10128_h2_10000hz_lowpass",
         ]

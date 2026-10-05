@@ -362,7 +362,7 @@ def expected_filter_names():
     """Expected filter names by channel."""
     return {
         "0": [
-            "mtu-5c_rmt03_10128_101",
+            "coil_101_response",
             "mv_to_v",
             "mtu-5c_rmt03_10128_h2_10000hz_lowpass",
         ],
@@ -372,7 +372,7 @@ def expected_filter_names():
             "mtu-5c_rmt03_10128_e1_10000hz_lowpass",
         ],
         "2": [
-            "mtu-5c_rmt03_10128_101",
+            "coil_101_response",
             "mv_to_v",
             "mtu-5c_rmt03_10128_h1_10000hz_lowpass",
         ],

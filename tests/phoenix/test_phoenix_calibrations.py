@@ -249,7 +249,7 @@ class TestPhoenixCalibrationMethods:
     def test_get_filter_sensor_name(self, phoenix_calibration):
         """Test get_filter_sensor_name method."""
         result = phoenix_calibration.get_filter_sensor_name("test_sensor")
-        expected = "mtu-5c_rmt03_10128_test_sensor"
+        expected = "coil_test_sensor_response"
         assert result == expected
 
     @patch("mt_io.phoenix.readers.calibrations.read_json_to_object")
@@ -453,7 +453,7 @@ class TestPhoenixCalibrationErrorHandling:
         """Test filter name generation with edge cases."""
         # Test with different sensor names
         name1 = phoenix_calibration.get_filter_sensor_name("test_sensor_123")
-        expected1 = f"{phoenix_calibration.base_filter_name}_test_sensor_123"
+        expected1 = "coil_test_sensor_123_response"
         assert name1 == expected1
 
         # Test with special characters (should be handled gracefully)

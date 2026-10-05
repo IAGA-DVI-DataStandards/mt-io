@@ -19,7 +19,11 @@ from pathlib import Path
 from typing import Any
 
 from loguru import logger
-from mt_metadata.timeseries.filters import ChannelResponse, CoefficientFilter
+from mt_metadata.timeseries.filters import (
+    ChannelResponse,
+    CoefficientFilter,
+    FrequencyResponseTableFilter,
+)
 
 from .calibrations import PhoenixCalibration
 from .config import PhoenixConfig
@@ -565,25 +569,53 @@ class TSReaderBase(Header):
             return dp_filter
         return None
 
-    def get_sensor_filter(self, scal_fn: str | Path) -> Any:
+    def get_sensor_filter(
+        self, scal_fn: str | Path | PhoenixCalibration
+    ) -> FrequencyResponseTableFilter | None:
         """
-        Get sensor filter from calibration file.
+        Get the coil response from a sensor calibration file.
+
+        The table of an EMpower scal.json export is named for the coil
+        serial, ``coil_<serial>_response``, as the channel metadata names
+        it, and runs from nanoTesla to milliVolt. A file holds the table of
+        one coil, under the tag of the channel it was calibrated on, which
+        need not be this channel's.
 
         Parameters
         ----------
-        scal_fn : str or Path
-            Path to sensor calibration file
+        scal_fn : str, Path or PhoenixCalibration
+            Path to the sensor calibration file, or the file already read
 
         Returns
         -------
-        Any
-            Sensor filter object
-
-        Notes
-        -----
-        This method is not implemented yet.
+        FrequencyResponseTableFilter or None
+            The coil response, or None if the file holds no coil table
         """
-        return None
+        if isinstance(scal_fn, PhoenixCalibration):
+            sensor_cal = scal_fn
+        else:
+            sensor_cal = PhoenixCalibration(scal_fn)
+        if not sensor_cal._has_read():
+            return None
+
+        component = self.channel_metadata.component
+        tables = {
+            channel.tag.lower(): getattr(sensor_cal, channel.tag.lower(), None)
+            for channel in sensor_cal.obj.cal_data
+        }
+        tables = {key: value for key, value in tables.items() if value is not None}
+        if not tables:
+            return None
+        coil_filter = tables.get(component, list(tables.values())[0])
+
+        sensor_id = self.channel_metadata.sensor.id
+        serial = str(sensor_cal.obj.sensor_serial)
+        if sensor_id not in [None, ""] and str(sensor_id) != serial:
+            self.logger.warning(
+                f"{sensor_cal.cal_fn.name} is the calibration of coil {serial}, "
+                f"but channel {component} records coil {sensor_id}"
+            )
+        return coil_filter
 
     def get_mv_to_v_filter(self) -> CoefficientFilter:
         """
@@ -622,7 +654,7 @@ class TSReaderBase(Header):
         ----------
         rxcal_fn : str, Path or None, optional
             Path to receiver calibration file, by default None
-        scal_fn : str, Path or None, optional
+        scal_fn : str, Path, PhoenixCalibration or None, optional
             Path to sensor calibration file, by default None
 
         Returns
@@ -641,7 +673,7 @@ class TSReaderBase(Header):
             else:
                 self.logger.warning(
                     "Could not find Phoenix coil sensor calibration filter "
-                    f"for channel {ch_metadata.comp}"
+                    f"for channel {ch_metadata.component}"
                 )
 
         if ch_metadata.type in ["electric"]:
