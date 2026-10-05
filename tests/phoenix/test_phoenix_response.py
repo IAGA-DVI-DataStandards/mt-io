@@ -16,7 +16,7 @@ import numpy as np
 import pytest
 
 from mt_io.phoenix import read_phoenix
-from mt_io.phoenix.readers import PhoenixCalibration
+from mt_io.phoenix.readers import PhoenixCalibration, PhoenixReceiverMetadata
 
 RECORDING_ID = 1619493876
 SAMPLE_RATE = 150
@@ -263,3 +263,32 @@ class TestCoilResponse:
         finally:
             logger.remove(handler)
         assert any("coil 50002" in m and f"coil {COIL}" in m for m in messages)
+
+
+class TestDipoleNames:
+    @staticmethod
+    def _dipoles(tmp_path, lengths):
+        """Receiver metadata of a station with E1 and E2 of the given lengths"""
+        folder = tmp_path / "station"
+        write_station(folder)
+        recmeta = json.loads((folder / "recmeta.json").read_text())
+        e1 = recmeta["chconfig"]["chans"][0]
+        e2 = dict(e1, tag="E2")
+        for chan, length in zip((e1, e2), lengths):
+            chan["length1"], chan["length2"] = length / 2, length / 2
+        recmeta["chconfig"]["chans"].append(e2)
+        recmeta["channel_map"]["mapping"].append({"idx": 2, "tag": "E2"})
+        (folder / "recmeta.json").write_text(json.dumps(recmeta))
+        rx = PhoenixReceiverMetadata(folder / "recmeta.json")
+        return [
+            next(f.name for f in m.filters if f.name.startswith("dipole_"))
+            for m in (rx.e1_metadata, rx.e2_metadata)
+        ]
+
+    def test_lengths_that_differ_by_part_of_a_metre(self, tmp_path):
+        """Dipoles of 48.5 m and 48 m get filters of their own"""
+        assert self._dipoles(tmp_path, (48.5, 48.0)) == ["dipole_48.5m", "dipole_48m"]
+
+    def test_whole_lengths_keep_their_names(self, tmp_path):
+        """A dipole of a whole number of metres is named as before"""
+        assert self._dipoles(tmp_path, (100.0, 85.0)) == ["dipole_100m", "dipole_85m"]
