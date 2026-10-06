@@ -15,6 +15,7 @@ sensor calibrations.
 # =============================================================================
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any, TYPE_CHECKING
 
@@ -261,6 +262,9 @@ class PhoenixCalibration:
         ------
         IOError
             If the calibration file cannot be found or read.
+        ValueError
+            If the file is not JSON, such as the binary .rxcal and .scal
+            files EMpower keeps, which are not read here.
 
         Notes
         -----
@@ -274,7 +278,14 @@ class PhoenixCalibration:
         if not self.cal_fn.exists():
             raise IOError(f"Could not find {self.cal_fn}")
 
-        self.obj = read_json_to_object(self.cal_fn)
+        try:
+            self.obj = read_json_to_object(self.cal_fn)
+        except (UnicodeDecodeError, json.JSONDecodeError) as error:
+            raise ValueError(
+                f"{self.cal_fn} is not an EMpower JSON calibration. The binary "
+                ".rxcal and .scal files cannot be read; export them from EMpower "
+                "as .rxcal.json and .scal.json and use those."
+            ) from error
 
         for channel in self.obj.cal_data:
             comp = channel.tag.lower()

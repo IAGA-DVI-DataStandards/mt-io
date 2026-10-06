@@ -292,3 +292,15 @@ class TestDipoleNames:
     def test_whole_lengths_keep_their_names(self, tmp_path):
         """A dipole of a whole number of metres is named as before"""
         assert self._dipoles(tmp_path, (100.0, 85.0)) == ["dipole_100m", "dipole_85m"]
+
+
+class TestBinaryCalibration:
+    @pytest.mark.parametrize("name", ["10128_5F5E1000.rxcal", "50001_5F5E1000.scal"])
+    def test_binary_file_names_the_json_export(self, tmp_path, name):
+        """A binary calibration raises a ValueError asking for the JSON export"""
+        fn = tmp_path / name
+        fn.write_bytes(b"\x06\x06\x00\x01_\x05\xa2_10128\x00" + bytes(range(128, 256)))
+        with pytest.raises(ValueError, match="EMpower JSON") as error:
+            PhoenixCalibration(fn)
+        assert name in str(error.value)
+        assert ".rxcal.json and .scal.json" in str(error.value)
