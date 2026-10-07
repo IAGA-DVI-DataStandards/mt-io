@@ -297,3 +297,81 @@ class TestCountPastTheEnd:
         assert list(df.n_samples) == [N_SAMPLES, 300]
         end = MTime(time_stamp=df.end.iloc[1])
         assert end == MTime(time_stamp=FIRST_BURST + 30, gps_time=True) + 300 / 24000
+
+
+EXTENSION = {30: "td_30", 150: "td_150", 2400: "td_2400", 24000: "td_24k"}
+
+
+def write_burst_file(station: Path, rate: int, stamps: list, n: int) -> Path:
+    """Write a segmented file at `rate` with a burst of `n` samples per stamp"""
+    path = station / "0" / f"10128_{RECORDING_ID:08X}_0_00000001.{EXTENSION[rate]}"
+    body = b""
+    for k, stamp in enumerate(stamps):
+        values = burst_values(k, n)
+        sub = struct.pack(
+            "<IIHHfff", stamp, n, 0, 0, values.min(), values.max(), values.mean()
+        )
+        body += sub.ljust(32, b"\x00") + values.tobytes()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(phoenix_header(rate) + body)
+    return path
+
+
+def write_continuous_file(station: Path, rate: int, n: int) -> Path:
+    """Write a continuous file of `n` samples at `rate`"""
+    path = station / "0" / f"10128_{RECORDING_ID:08X}_0_00000001.{EXTENSION[rate]}"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    samples = np.arange(n, dtype=np.float32)
+    path.write_bytes(phoenix_header(rate) + samples.tobytes())
+    return path
+
+
+# the sampling modes of the EMpower set up: bursts (rate, samples, spacing
+# in s, offset from the first stamp in s) over a continuous stream (rate)
+MODES = {
+    "high": ([(24000, 480, 30, 0)], 150),
+    "low": ([(24000, 240, 60, 0)], 150),
+    "longterm": ([(24000, 240, 600, 0), (2400, 480, 600, 1)], 30),
+    "continuous": ([], 150),
+}
+
+
+class TestSamplingModes:
+    @pytest.mark.parametrize("mode", list(MODES))
+    def test_runs_follow_the_files(self, tmp_path, mode):
+        """Each burst is a run of the length and at the stamp its file gives"""
+        bursts, continuous = MODES[mode]
+        station = write_station(tmp_path / "10128_2021-04-27-032436")
+        for rate, n, spacing, offset in bursts:
+            stamps = [FIRST_BURST + offset + spacing * k for k in range(3)]
+            write_burst_file(station, rate, stamps, n)
+        write_continuous_file(station, continuous, 10 * continuous)
+        rates = [continuous] + [rate for rate, *_ in bursts]
+        runs = PhoenixCollection(tmp_path).get_runs(rates)["MT001"]
+        stem = EXTENSION[continuous].split("_")[-1]
+        assert f"sr{stem}_0001" in runs
+        assert len(runs) == 1 + 3 * len(bursts)
+        for rate, n, spacing, offset in bursts:
+            stem = EXTENSION[rate].split("_")[-1]
+            names = sorted(name for name in runs if name.startswith(f"sr{stem}_"))
+            assert len(names) == 3
+            for k, name in enumerate(names):
+                row = next(runs[name].itertuples())
+                stamp = FIRST_BURST + offset + spacing * k
+                assert MTime(time_stamp=row.start) == MTime(
+                    time_stamp=stamp, gps_time=True
+                )
+                assert row.n_samples == n
+                ch = read_phoenix(row.fn)[row.segment]
+                assert ch.sample_rate == rate
+                assert ch.n_samples == n
+                np.testing.assert_array_equal(ch.ts, burst_values(k, n))
+
+    def test_longterm_bursts_at_two_rates(self, tmp_path):
+        """A td_2400 file reads as bursts, as a td_24k file does"""
+        station = write_station(tmp_path / "10128_2021-04-27-032436")
+        fn = write_burst_file(station, 2400, [FIRST_BURST, FIRST_BURST + 600], 480)
+        bursts = read_phoenix(fn)
+        assert [c.n_samples for c in bursts] == [480, 480]
+        assert bursts[1].start - bursts[0].start == 600
+        assert all(c.sample_rate == 2400 for c in bursts)
