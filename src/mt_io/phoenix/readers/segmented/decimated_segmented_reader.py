@@ -13,6 +13,7 @@ Revised 2022 by J. Peacock
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from struct import unpack_from
 from typing import Any, BinaryIO
@@ -150,10 +151,29 @@ class SubHeader:
         """
         Number of samples in the segment.
 
+        This is the sub-header's count, unless the segment has been read
+        from a file that ends before that many samples, when it is the
+        number the file holds (see ``n_samples_header``).
+
         Returns
         -------
         int or None
             Number of samples if header is available, None otherwise
+        """
+        n_present = getattr(self, "_n_present", None)
+        if n_present is not None:
+            return n_present
+        return self.n_samples_header
+
+    @property
+    def n_samples_header(self) -> int | None:
+        """
+        Number of samples the sub-header gives for the segment.
+
+        Returns
+        -------
+        int or None
+            Sample count of the sub-header if available, None otherwise
         """
         if self._has_header():
             value = self._unpack_value("n_samples")
@@ -291,7 +311,10 @@ class Segment(SubHeader):
 
         With ``metadata_only`` the samples are stepped over, so the stream
         is left at the next sub-header either way. At the end of the file,
-        where no whole sub-header is left, the segment has no header.
+        where no whole sub-header is left, the segment has no header. A
+        segment whose count runs past the end of the file, as in a file cut
+        short when a recording stops, holds the samples the file has, and
+        ``n_samples`` gives that number.
 
         Parameters
         ----------
@@ -302,10 +325,29 @@ class Segment(SubHeader):
         if self._header is None or len(self._header) < self.header_length:
             self._header = None
             return
+        count = self.n_samples
+        left = self._bytes_left()
+        if left is not None and 4 * count > left:
+            self._n_present = left // 4
+            count = self._n_present
         if metadata_only:
-            self.stream.seek(4 * self.n_samples, 1)
+            self.stream.seek(4 * count, 1)
         else:
-            self.data = np.fromfile(self.stream, dtype=np.float32, count=self.n_samples)
+            self.data = np.fromfile(self.stream, dtype=np.float32, count=count)
+
+    def _bytes_left(self) -> int | None:
+        """
+        Bytes from the stream position to the end of the file.
+
+        Returns
+        -------
+        int or None
+            Bytes left, or None if the stream is not a file
+        """
+        try:
+            return os.fstat(self.stream.fileno()).st_size - self.stream.tell()
+        except (AttributeError, OSError, TypeError, ValueError):
+            return None
 
     @property
     def segment_start_time(self) -> MTime | None:
@@ -388,11 +430,11 @@ def _read_segments(
         segment.read_segment(metadata_only=metadata_only)
         if not segment._has_header():
             break
-        if segment.data is not None and segment.data.size < segment.n_samples:
+        if segment.n_samples < segment.n_samples_header:
             reader.logger.warning(
                 f"{reader.file_name}: segment {segment.segment} holds "
-                f"{segment.data.size} of {segment.n_samples} samples, the file "
-                "ends part way through it"
+                f"{segment.n_samples} of {segment.n_samples_header} samples, the "
+                "file ends part way through it"
             )
         segments.append(segment)
     reader.logger.debug(f"Read {len(segments)} segments from {reader.file_name}")

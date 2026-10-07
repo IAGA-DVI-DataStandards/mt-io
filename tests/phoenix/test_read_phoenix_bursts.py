@@ -253,3 +253,47 @@ class TestCollectionBursts:
                 assert len(run_df) == 1
                 start = MTime(time_stamp=run_df.start.iloc[0])
                 assert start == MTime(time_stamp=first + 30 * k, gps_time=True)
+
+
+class TestCountPastTheEnd:
+    @staticmethod
+    def _cut(path: Path, count: int = 1121984524, keep: int = 300) -> Path:
+        """Give the second burst a count past the end and cut its samples"""
+        raw = bytearray(path.read_bytes())
+        second = 128 + 32 + 4 * N_SAMPLES
+        struct.pack_into("<I", raw, second + 4, count)
+        path.write_bytes(bytes(raw[: second + 32 + 4 * keep]))
+        return path
+
+    def test_read_gives_the_samples_present(self, two_bursts):
+        """The cut burst holds the samples the file has, with a warning"""
+        from loguru import logger
+
+        self._cut(two_bursts)
+        messages = []
+        handler = logger.add(lambda m: messages.append(str(m)), level="WARNING")
+        try:
+            bursts = read_phoenix(two_bursts)
+        finally:
+            logger.remove(handler)
+        assert [c.n_samples for c in bursts] == [N_SAMPLES, 300]
+        np.testing.assert_array_equal(bursts[1].ts, burst_values(1)[:300])
+        assert any("segment 1 holds 300 of 1121984524 samples" in m for m in messages)
+
+    def test_metadata_counts_the_samples_present(self, two_bursts):
+        """A metadata walk gives the samples the file holds, not the count"""
+        self._cut(two_bursts)
+        segments = open_phoenix(two_bursts).read_segments(metadata_only=True)
+        assert [s.n_samples for s in segments] == [N_SAMPLES, 300]
+        assert segments[1].n_samples_header == 1121984524
+        assert segments[1].segment_end_time == segments[1].segment_start_time + (
+            300 / 24000
+        )
+
+    def test_collection_row_of_the_cut_burst(self, two_bursts):
+        """The collection lists the cut burst with the samples it holds"""
+        self._cut(two_bursts)
+        df = PhoenixCollection(two_bursts.parent.parent).to_dataframe([24000])
+        assert list(df.n_samples) == [N_SAMPLES, 300]
+        end = MTime(time_stamp=df.end.iloc[1])
+        assert end == MTime(time_stamp=FIRST_BURST + 30, gps_time=True) + 300 / 24000
