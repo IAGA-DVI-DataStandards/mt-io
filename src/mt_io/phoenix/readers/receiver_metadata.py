@@ -311,6 +311,31 @@ class PhoenixReceiverMetadata:
             raise ValueError(f"Could not find {index} in channel map.")
         raise AttributeError("No metadata object loaded")
 
+    def _note_polarity(self, c: Electric | Magnetic, ch: SimpleNamespace) -> None:
+        """
+        Record EMpower's polInv flag of a channel in its comments.
+
+        EMpower can mark a channel as inverted (polInv in
+        empower_recmeta.json). The flag is kept in the channel comments and
+        the samples are left as recorded: on a survey where it was checked
+        against the recorded field, the flag did not predict which channels
+        were reversed.
+
+        Parameters
+        ----------
+        c : Electric or Magnetic
+            Channel metadata to note the flag in.
+        ch : SimpleNamespace
+            The channel's entry in chconfig.
+        """
+        if getattr(ch, "polInv", False):
+            c.comments.value = (
+                "polInv is true in the receiver metadata: EMpower marks this "
+                "channel as inverted. The samples are as recorded, with no "
+                "change of sign."
+            )
+            self.logger.info(f"polInv is true for {ch.tag}; samples left as recorded")
+
     def _to_electric_metadata(self, tag: str) -> Electric:
         """
         Convert Phoenix configuration to Electric channel metadata.
@@ -352,6 +377,7 @@ class PhoenixReceiverMetadata:
                         f"channel '{ch.tag}'."
                     )
             c.channel_number = self.get_ch_index(tag)
+            self._note_polarity(c, ch)
             c.dipole_length = ch.length1 + ch.length2
             # the dipole stage is named for the whole length, so that two
             # dipoles of different length never share a filter name
@@ -406,6 +432,7 @@ class PhoenixReceiverMetadata:
             ch = self.obj.chconfig.chans[self.get_ch_index(tag)]
 
             c.channel_number = self.get_ch_index(tag)
+            self._note_polarity(c, ch)
             c.units = "V"
             c.time_period.start = self.obj.start
             c.time_period.end = self.obj.stop

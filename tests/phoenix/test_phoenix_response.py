@@ -304,3 +304,32 @@ class TestBinaryCalibration:
             PhoenixCalibration(fn)
         assert name in str(error.value)
         assert ".rxcal.json and .scal.json" in str(error.value)
+
+
+class TestPolarityFlag:
+    @staticmethod
+    def _station(tmp_path, flags):
+        """A station whose E1 and H1 carry the given polInv flags"""
+        paths = write_station(tmp_path / "station")
+        recmeta_fn = tmp_path / "station" / "recmeta.json"
+        recmeta = json.loads(recmeta_fn.read_text())
+        for chan, flag in zip(recmeta["chconfig"]["chans"], flags):
+            chan["polInv"] = flag
+        recmeta_fn.write_text(json.dumps(recmeta))
+        return paths
+
+    def test_flag_kept_in_the_comments(self, tmp_path):
+        """A channel with polInv true says so in its comments"""
+        paths = self._station(tmp_path, (False, True))
+        h1 = read_phoenix(paths["h1"])
+        e1 = read_phoenix(paths["e1"])
+        assert "polInv is true" in h1.channel_metadata.comments.value
+        assert not e1.channel_metadata.comments.value
+
+    def test_samples_keep_their_sign(self, tmp_path):
+        """The samples of a flagged channel are as recorded"""
+        paths = self._station(tmp_path, (True, True))
+        for comp in ("e1", "h1"):
+            ch = read_phoenix(paths[comp])
+            np.testing.assert_array_equal(ch.ts, sine())
+            assert "polInv is true" in ch.channel_metadata.comments.value
