@@ -574,6 +574,12 @@ class PhoenixReceiverMetadata:
         """
         Station metadata from receiver configuration.
 
+        The reference frame is left at the default, geographic, with a
+        declination of zero, as the receiver metadata gives no declination.
+        The sensors are laid out to the north the field crew used, which
+        may be magnetic north; the files do not record which, so set the
+        declination before rotating a station laid out to magnetic north.
+
         Returns
         -------
         Station

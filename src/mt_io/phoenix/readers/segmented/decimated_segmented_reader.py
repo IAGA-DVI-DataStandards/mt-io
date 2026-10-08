@@ -494,6 +494,15 @@ class DecimatedSegmentedReader(TSReaderBase):
     These files hold a burst per segment, each with a sub header giving its
     GPS stamp and sample count; ``to_channel_ts`` returns every burst.
 
+    The bursts and the continuous stream of one receiver (td_150, td_30) are
+    not aligned to the sample: the continuous stream shows a signal later
+    than the bursts under most software releases, and earlier under
+    v1.32.0 and v1.42.2.2. Neither reader corrects this; see
+    ``DecimatedContinuousReader``.
+
+    Receiver software v1.54.2 stamps its bursts one second low, which is
+    not corrected either; see ``DecimatedContinuousReader``.
+
     Parameters
     ----------
     path : str or Path
