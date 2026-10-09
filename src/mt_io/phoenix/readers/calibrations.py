@@ -8,6 +8,10 @@ Calibrations can come in json files.  the JSON file includes filters
 for all lowpass filters, so you need to match the lowpass filter used in the
 setup with the lowpass filter.  Then you need to add the dipole length and
 sensor calibrations.
+
+A coil calibration can also be read from the binary .scal file that EMpower
+writes, which holds the same table as its .scal.json export.  The binary
+receiver calibration (.rxcal) is not read.
 """
 
 # =============================================================================
@@ -16,7 +20,9 @@ sensor calibrations.
 from __future__ import annotations
 
 import json
+import struct
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, TYPE_CHECKING
 
 import numpy as np
@@ -30,6 +36,22 @@ if TYPE_CHECKING:
 
 
 # =============================================================================
+# Binary calibration files of EMpower, little-endian: a 256-byte header, then
+# one block per channel, holding bands of 32-byte records.
+# =============================================================================
+SCAL_SIGNATURE = b"\x05\x06\x00\x01"
+RXCAL_SIGNATURE = b"\x06\x06\x00\x01"
+BINARY_SUFFIXES = [".scal", ".rxcal"]
+BINARY_HEADER_SIZE = 256
+BINARY_BLOCK_SIZE = 72
+BINARY_BAND_SIZE = 12
+BINARY_RECORD_DTYPE = np.dtype(
+    [("frequency", "<f4"), ("real", "<f4"), ("imaginary", "<f4"), ("other", "V20")]
+)
+# the receiver type EMpower exports for each receiver model code
+INSTRUMENT_TYPES = {"RMT03": "MTU-5C", "RMT05": "MTU-8A"}
+
+# =============================================================================
 
 
 class PhoenixCalibration:
@@ -39,6 +61,8 @@ class PhoenixCalibration:
     This class reads Phoenix calibration files in JSON format and provides
     access to frequency response filters for different channels and lowpass
     filter settings. It supports both receiver and sensor calibration files.
+    A sensor calibration can be given as the EMpower JSON export (.scal.json)
+    or as the binary file (.scal); both give the same filters.
 
     Parameters
     ----------
@@ -252,6 +276,10 @@ class PhoenixCalibration:
         - Dictionary of filters by frequency (receiver calibration)
         - Single filter object (sensor calibration)
 
+        A binary coil calibration (.scal), known by its first four bytes or
+        its suffix, is read with `read_binary` into the same object that the
+        JSON export gives.
+
         Parameters
         ----------
         cal_fn : str, pathlib.Path, or None, optional
@@ -263,8 +291,8 @@ class PhoenixCalibration:
         IOError
             If the calibration file cannot be found or read.
         ValueError
-            If the file is not JSON, such as the binary .rxcal and .scal
-            files EMpower keeps, which are not read here.
+            If the file is neither JSON nor a binary coil calibration, or is
+            a binary receiver calibration (.rxcal), which is not read here.
 
         Notes
         -----
@@ -278,14 +306,16 @@ class PhoenixCalibration:
         if not self.cal_fn.exists():
             raise IOError(f"Could not find {self.cal_fn}")
 
-        try:
-            self.obj = read_json_to_object(self.cal_fn)
-        except (UnicodeDecodeError, json.JSONDecodeError) as error:
-            raise ValueError(
-                f"{self.cal_fn} is not an EMpower JSON calibration. The binary "
-                ".rxcal and .scal files cannot be read; export them from EMpower "
-                "as .rxcal.json and .scal.json and use those."
-            ) from error
+        if self._is_binary():
+            self.obj = self.read_binary()
+        else:
+            try:
+                self.obj = read_json_to_object(self.cal_fn)
+            except (UnicodeDecodeError, json.JSONDecodeError) as error:
+                raise ValueError(
+                    f"{self.cal_fn} is neither an EMpower JSON calibration nor "
+                    "a binary coil calibration (.scal)."
+                ) from error
 
         for channel in self.obj.cal_data:
             comp = channel.tag.lower()
@@ -314,6 +344,186 @@ class PhoenixCalibration:
 
             else:
                 setattr(self, comp, ch_cal_dict)
+
+    def _is_binary(self) -> bool:
+        """
+        Check if the calibration file is a binary EMpower file.
+
+        A binary file begins with the signature of a coil or receiver
+        calibration, or is named .scal or .rxcal; the JSON exports are named
+        .scal.json and .rxcal.json.
+
+        Returns
+        -------
+        bool
+            True if the file is to be read as a binary calibration.
+        """
+        with open(self.cal_fn, "rb") as fid:
+            signature = fid.read(4)
+        if signature in [SCAL_SIGNATURE, RXCAL_SIGNATURE]:
+            return True
+        return self.cal_fn.suffix.lower() in BINARY_SUFFIXES
+
+    @staticmethod
+    def _get_binary_text(data: bytes, start: int, length: int = 10) -> str:
+        """
+        Get a text field of a binary calibration, padded with zero bytes.
+
+        Parameters
+        ----------
+        data : bytes
+            Contents of the binary calibration file.
+        start : int
+            Byte where the field starts.
+        length : int, optional
+            Length of the field in bytes, by default 10.
+
+        Returns
+        -------
+        str
+            The text up to the first zero byte.
+        """
+        field = data[start : start + length].split(b"\x00")[0]
+        return field.decode("ascii", errors="replace").strip()
+
+    def read_binary(self, cal_fn: str | Path | None = None) -> SimpleNamespace:
+        """
+        Read a binary coil calibration (.scal) into the form of its JSON export.
+
+        The layout is that of the files EMpower 2.22 writes (file version
+        1.0). Offsets are in bytes from the start of the file, of the
+        channel block or of the band; bytes not listed are not read.
+
+        - header, 256 bytes: signature 05 06 00 01 at 0, calibration time
+          (uint32, Unix seconds) at 4, serial of the receiver the coil was
+          calibrated on at 8, coil serial at 59, latitude, longitude and
+          altitude (float32) at 111, receiver model code at 125. Text
+          fields are 10 bytes, padded with zero bytes.
+        - one channel block: channel tag (2 bytes) at 30, number of bands
+          at 71, the bands from 72.
+        - each band: its index at 0, number of records at 11, the records
+          from 12.
+        - each record, 32 bytes: frequency, real and imaginary part of the
+          response (float32) at 0, 4 and 8.
+
+        The magnitude is the modulus of the response and the phase its
+        argument in degrees, with the records in ascending frequency, as in
+        the JSON export.
+
+        Parameters
+        ----------
+        cal_fn : str, pathlib.Path, or None, optional
+            Path to the binary calibration file. If None, uses the
+            calibration file path already set.
+
+        Returns
+        -------
+        SimpleNamespace
+            The calibration with the attributes of the EMpower JSON export.
+
+        Raises
+        ------
+        ValueError
+            If the file is a binary receiver calibration (.rxcal), which
+            lacks the low-frequency curve and the phase delay that EMpower
+            adds on export; if it does not begin with the coil signature; or
+            if a band index, a record count or the file length does not
+            match the layout.
+        """
+        if cal_fn is not None:
+            self._cal_fn = Path(cal_fn)
+
+        with open(self.cal_fn, "rb") as fid:
+            data = fid.read()
+
+        signature = data[:4]
+        if signature == RXCAL_SIGNATURE:
+            raise ValueError(
+                f"{self.cal_fn} is a binary receiver calibration, which is not "
+                "read: it lacks the low-frequency curve and the phase delay that "
+                "EMpower adds on export. Use its EMpower JSON export (.rxcal.json)."
+            )
+        if signature != SCAL_SIGNATURE:
+            raise ValueError(
+                f"{self.cal_fn} is not a Phoenix binary coil calibration: it "
+                f"begins with {signature.hex(' ')}, not {SCAL_SIGNATURE.hex(' ')}."
+            )
+        if len(data) < BINARY_HEADER_SIZE + BINARY_BLOCK_SIZE:
+            raise ValueError(
+                f"{self.cal_fn} is cut short: {len(data)} bytes cannot hold the "
+                "header and the channel block."
+            )
+
+        block = BINARY_HEADER_SIZE
+        n_bands = data[block + 71]
+        if n_bands == 0:
+            raise ValueError(f"{self.cal_fn} holds no band of records.")
+
+        position = block + BINARY_BLOCK_SIZE
+        chan_data = []
+        for index in range(n_bands):
+            if position + BINARY_BAND_SIZE > len(data):
+                raise ValueError(
+                    f"{self.cal_fn} is cut short: band {index} runs past the end "
+                    "of the file."
+                )
+            if data[position] != index:
+                raise ValueError(
+                    f"{self.cal_fn} has band index {data[position]} at byte "
+                    f"{position}, where band {index} should be."
+                )
+            n_records = data[position + 11]
+            start = position + BINARY_BAND_SIZE
+            position = start + n_records * BINARY_RECORD_DTYPE.itemsize
+            if n_records == 0 or position > len(data):
+                raise ValueError(
+                    f"{self.cal_fn} gives {n_records} records for band {index}, "
+                    f"which do not fit in its {len(data)} bytes: the file is cut "
+                    "short or the record count is wrong."
+                )
+            records = np.frombuffer(
+                data, dtype=BINARY_RECORD_DTYPE, count=n_records, offset=start
+            )
+            records = records[np.argsort(records["frequency"], kind="stable")]
+            real = records["real"].astype(float)
+            imaginary = records["imaginary"].astype(float)
+            response = real + 1j * imaginary
+            chan_data.append(
+                SimpleNamespace(
+                    num_records=int(n_records),
+                    freq_Hz=records["frequency"].astype(float).tolist(),
+                    magnitude=np.abs(response).tolist(),
+                    phs_deg=np.degrees(np.angle(response)).tolist(),
+                )
+            )
+        if position != len(data):
+            raise ValueError(
+                f"{self.cal_fn} has {len(data) - position} bytes after its "
+                "channel block, where a coil calibration ends: the record count "
+                "is wrong or the file holds more than one channel."
+            )
+
+        latitude, longitude, altitude = struct.unpack_from("<3f", data, 111)
+        instrument_model = self._get_binary_text(data, 125)
+        return SimpleNamespace(
+            file_type="sensor calibration",
+            inst_serial=self._get_binary_text(data, 8),
+            instrument_model=instrument_model,
+            instrument_type=INSTRUMENT_TYPES.get(instrument_model.split("-")[0]),
+            sensor_serial=self._get_binary_text(data, 59),
+            latitude=latitude,
+            longitude=longitude,
+            altitude=altitude,
+            timestamp_utc=struct.unpack_from("<I", data, 4)[0],
+            num_channels=1,
+            cal_data=[
+                SimpleNamespace(
+                    tag=self._get_binary_text(data, block + 30, 2),
+                    num_of_responses=len(chan_data),
+                    chan_data=chan_data,
+                )
+            ],
+        )
 
     def get_filter(
         self, channel: str, filter_name: str | int

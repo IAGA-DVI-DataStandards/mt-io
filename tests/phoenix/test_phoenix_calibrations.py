@@ -8,6 +8,7 @@ Pytest test suite for Phoenix Geophysics calibration functionality.
 from __future__ import annotations
 
 import json
+import struct
 import tempfile
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -590,3 +591,154 @@ class TestPhoenixCalibrationMocking:
 
         with pytest.raises(IOError, match="Could not find"):
             cal.read()
+
+
+# =============================================================================
+# Binary Coil Calibration Tests
+# =============================================================================
+
+# (frequency, real, imaginary) of a coil, in the descending order of the file
+BINARY_RECORDS = [
+    (10240.0, -6.75, -27.5),
+    (100.0, 3.0, -4.0),
+    (1.0, 0.25, 0.5),
+    (0.0625, 0.0078125, 0.03125),
+]
+
+
+def binary_scal_bytes(records=BINARY_RECORDS, signature=b"\x05\x06\x00\x01"):
+    """Bytes of a binary coil calibration of coil 50001 holding `records`."""
+    header = bytearray(256)
+    header[0:4] = signature
+    struct.pack_into("<I", header, 4, 1600000000)
+    header[8:13] = b"10001"
+    header[59:64] = b"50001"
+    header[69:76] = b"MTC-150"
+    struct.pack_into("<3f", header, 111, 10.0, 20.0, 30.0)
+    header[125:130] = b"RMT05"
+    block = bytearray(72)
+    block[30:32] = b"H1"
+    block[71] = 1
+    band = bytearray(12)
+    band[11] = len(records)
+    body = b"".join(struct.pack("<3f20x", *record) for record in records)
+    return bytes(header + block + band) + body
+
+
+@pytest.fixture
+def binary_scal_file(tmp_path):
+    """Fixture writing a binary coil calibration, 50001_5F5E1000.scal."""
+    fn = tmp_path / "50001_5F5E1000.scal"
+    fn.write_bytes(binary_scal_bytes())
+    return fn
+
+
+class TestPhoenixCalibrationBinary:
+    """Test reading the binary coil calibration (.scal)."""
+
+    def test_binary_coil_read_back(self, binary_scal_file):
+        """A binary .scal reads back as the coil table written, ascending."""
+        cal = PhoenixCalibration(binary_scal_file)
+        records = np.array(sorted(BINARY_RECORDS))
+        response = records[:, 1] + 1j * records[:, 2]
+
+        assert cal.obj.file_type == "sensor calibration"
+        assert cal.obj.sensor_serial == "50001"
+        assert cal.obj.inst_serial == "10001"
+        assert cal.obj.instrument_model == "RMT05"
+        assert cal.obj.instrument_type == "MTU-8A"
+        assert cal.obj.latitude == 10.0
+        assert cal.calibration_date == MTime(time_stamp=1600000000)
+        fap = cal.h1
+        assert fap.name == "coil_50001_response"
+        assert fap.units_in == "nanoTesla"
+        assert fap.units_out == "milliVolt"
+        assert np.array_equal(fap.frequencies, records[:, 0])
+        assert np.allclose(fap.amplitudes, np.abs(response), rtol=1e-12)
+        assert np.allclose(fap.phases, np.angle(response), rtol=1e-12)
+
+    def test_binary_and_json_give_the_same_filter(self, binary_scal_file, tmp_path):
+        """A .scal and its .scal.json export give the same coil filter."""
+        records = np.array(sorted(BINARY_RECORDS))
+        response = records[:, 1] + 1j * records[:, 2]
+        json_fn = tmp_path / "50001_5F5E1000.scal.json"
+        json_fn.write_text(
+            json.dumps(
+                {
+                    "file_type": "sensor calibration",
+                    "inst_serial": "10001",
+                    "instrument_model": "RMT05",
+                    "instrument_type": "MTU-8A",
+                    "sensor_serial": "50001",
+                    "timestamp_utc": 1600000000,
+                    "num_channels": 1,
+                    "cal_data": [
+                        {
+                            "tag": "H1",
+                            "num_of_responses": 1,
+                            "chan_data": [
+                                {
+                                    "num_records": len(records),
+                                    "freq_Hz": records[:, 0].tolist(),
+                                    "magnitude": np.abs(response).tolist(),
+                                    "phs_deg": np.degrees(np.angle(response)).tolist(),
+                                }
+                            ],
+                        }
+                    ],
+                }
+            )
+        )
+        from_binary = PhoenixCalibration(binary_scal_file).h1
+        from_json = PhoenixCalibration(json_fn).h1
+
+        for attr in ["name", "units_in", "units_out", "calibration_date"]:
+            assert getattr(from_binary, attr) == getattr(from_json, attr)
+        assert np.array_equal(from_binary.frequencies, from_json.frequencies)
+        assert np.allclose(from_binary.amplitudes, from_json.amplitudes, rtol=1e-12)
+        assert np.allclose(from_binary.phases, from_json.phases, rtol=1e-12)
+
+    def test_binary_receiver_refused(self, tmp_path):
+        """A binary .rxcal is refused, naming the curve and asking for the JSON."""
+        fn = tmp_path / "10003_5F5E1000.rxcal"
+        fn.write_bytes(binary_scal_bytes(signature=b"\x06\x06\x00\x01"))
+        with pytest.raises(ValueError, match="low-frequency curve") as error:
+            PhoenixCalibration(fn)
+        assert fn.name in str(error.value)
+        assert "phase delay" in str(error.value)
+        assert ".rxcal.json" in str(error.value)
+
+    @pytest.mark.parametrize(
+        "signature", [b"\x07\x06\x00\x01", b"\x05\x06\x00\x02", b"\x00" * 4]
+    )
+    def test_wrong_signature_refused(self, tmp_path, signature):
+        """A .scal of another signature is refused, naming the file."""
+        fn = tmp_path / "50001_5F5E1000.scal"
+        fn.write_bytes(binary_scal_bytes(signature=signature))
+        with pytest.raises(ValueError, match="not a Phoenix binary coil") as error:
+            PhoenixCalibration(fn)
+        assert fn.name in str(error.value)
+
+    @pytest.mark.parametrize(
+        "change, message",
+        [
+            (lambda data: data[:-1], "cut short or the record count"),
+            (lambda data: data[:256], "cut short"),
+            (lambda data: data[:339] + bytes([5]) + data[340:], "record count"),
+            (lambda data: data[:339] + bytes([3]) + data[340:], "bytes after"),
+            (lambda data: data[:328] + bytes([1]) + data[329:], "band index 1"),
+        ],
+        ids=[
+            "cut by one byte",
+            "cut to the header",
+            "record count up one",
+            "record count down one",
+            "band index",
+        ],
+    )
+    def test_malformed_binary_refused(self, binary_scal_file, change, message):
+        """A cut .scal, or one with a wrong count or band index, is refused."""
+        binary_scal_file.write_bytes(change(binary_scal_file.read_bytes()))
+        with pytest.raises(ValueError, match=message) as error:
+            PhoenixCalibration(binary_scal_file)
+        assert binary_scal_file.name in str(error.value)
