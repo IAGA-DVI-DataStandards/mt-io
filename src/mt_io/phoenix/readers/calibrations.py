@@ -10,8 +10,9 @@ setup with the lowpass filter.  Then you need to add the dipole length and
 sensor calibrations.
 
 A coil calibration can also be read from the binary .scal file that EMpower
-writes, which holds the same table as its .scal.json export.  The binary
-receiver calibration (.rxcal) is not read.
+writes, which holds the same table as its .scal.json export, whatever the
+coil model and the firmware generation of the receiver that made it.  The
+binary receiver calibration (.rxcal) is not read.
 """
 
 # =============================================================================
@@ -26,6 +27,7 @@ from types import SimpleNamespace
 from typing import Any, TYPE_CHECKING
 
 import numpy as np
+from loguru import logger
 from mt_metadata.common.mttime import MTime
 from mt_metadata.timeseries.filters import FrequencyResponseTableFilter
 
@@ -37,10 +39,15 @@ if TYPE_CHECKING:
 
 # =============================================================================
 # Binary calibration files of EMpower, little-endian: a 256-byte header, then
-# one block per channel, holding bands of 32-byte records.
+# one block per channel, holding bands of 32-byte records. Byte 0 tells a coil
+# file from a receiver file, byte 1 is the firmware generation of the receiver
+# that made the calibration, and bytes 2 and 3 are 00 01.
 # =============================================================================
-SCAL_SIGNATURE = b"\x05\x06\x00\x01"
-RXCAL_SIGNATURE = b"\x06\x06\x00\x01"
+BINARY_COIL = 0x05
+BINARY_RECEIVER = 0x06
+BINARY_TAIL = b"\x00\x01"
+# the firmware generations of the files the layout has been checked on
+BINARY_GENERATIONS = [0x05, 0x06, 0x07]
 BINARY_SUFFIXES = [".scal", ".rxcal"]
 BINARY_HEADER_SIZE = 256
 BINARY_BLOCK_SIZE = 72
@@ -80,6 +87,7 @@ class PhoenixCalibration:
 
     def __init__(self, cal_fn: str | Path | None = None, **kwargs: Any) -> None:
         self.obj: Any = None
+        self.logger = logger
 
         for key, value in kwargs.items():
             setattr(self, key, value)
@@ -349,9 +357,9 @@ class PhoenixCalibration:
         """
         Check if the calibration file is a binary EMpower file.
 
-        A binary file begins with the signature of a coil or receiver
-        calibration, or is named .scal or .rxcal; the JSON exports are named
-        .scal.json and .rxcal.json.
+        A binary file begins with 05 (coil) or 06 (receiver), the firmware
+        generation and 00 01, or is named .scal or .rxcal; the JSON exports
+        are named .scal.json and .rxcal.json.
 
         Returns
         -------
@@ -360,7 +368,11 @@ class PhoenixCalibration:
         """
         with open(self.cal_fn, "rb") as fid:
             signature = fid.read(4)
-        if signature in [SCAL_SIGNATURE, RXCAL_SIGNATURE]:
+        if (
+            len(signature) == 4
+            and signature[0] in [BINARY_COIL, BINARY_RECEIVER]
+            and signature[2:] == BINARY_TAIL
+        ):
             return True
         return self.cal_fn.suffix.lower() in BINARY_SUFFIXES
 
@@ -390,15 +402,23 @@ class PhoenixCalibration:
         """
         Read a binary coil calibration (.scal) into the form of its JSON export.
 
-        The layout is that of the files EMpower 2.22 writes (file version
-        1.0). Offsets are in bytes from the start of the file, of the
-        channel block or of the band; bytes not listed are not read.
+        The layout is the same in the files of every firmware generation
+        seen (05, 06 and 07) and for the MTC-150 and MTC-155 coils. The
+        number of records in each band comes from that band's header; it
+        has differed between firmware generations, not between coil models.
+        A file is read when it begins with 05, a generation and 00 01, and
+        the header, the channel block, the band headers and the records
+        account for every byte of it; a generation not seen before is read
+        with a warning. Offsets are in bytes from the start of the file, of
+        the channel block or of the band; bytes not listed are not read.
 
-        - header, 256 bytes: signature 05 06 00 01 at 0, calibration time
-          (uint32, Unix seconds) at 4, serial of the receiver the coil was
-          calibrated on at 8, coil serial at 59, latitude, longitude and
-          altitude (float32) at 111, receiver model code at 125. Text
-          fields are 10 bytes, padded with zero bytes.
+        - header, 256 bytes: 05 (a coil calibration) at 0, the firmware
+          generation at 1, 00 01 at 2, calibration time (uint32, Unix
+          seconds) at 4, serial of the receiver the coil was calibrated on
+          at 8, its timing-board firmware at 49, coil serial at 59, coil
+          model at 69, latitude, longitude and altitude (float32) at 111,
+          receiver model code at 125. Text fields are 10 bytes, padded with
+          zero bytes.
         - one channel block: channel tag (2 bytes) at 30, number of bands
           at 71, the bands from 72.
         - each band: its index at 0, number of records at 11, the records
@@ -419,16 +439,20 @@ class PhoenixCalibration:
         Returns
         -------
         SimpleNamespace
-            The calibration with the attributes of the EMpower JSON export.
+            The calibration with the attributes of the EMpower JSON export,
+            and three that the export does not hold: the firmware generation
+            (`firmware_generation`), the timing-board firmware of the
+            receiver (`timing_firmware`) and the coil model
+            (`sensor_model`).
 
         Raises
         ------
         ValueError
-            If the file is a binary receiver calibration (.rxcal), which
-            lacks the low-frequency curve and the phase delay that EMpower
-            adds on export; if it does not begin with the coil signature; or
-            if a band index, a record count or the file length does not
-            match the layout.
+            If the file is a binary receiver calibration (byte 0 is 06),
+            which lacks the low-frequency curve and the phase delay that
+            EMpower adds on export; if it does not begin with 05, a firmware
+            generation and 00 01; or if a band index, a record count or the
+            file length does not match the layout.
         """
         if cal_fn is not None:
             self._cal_fn = Path(cal_fn)
@@ -437,17 +461,24 @@ class PhoenixCalibration:
             data = fid.read()
 
         signature = data[:4]
-        if signature == RXCAL_SIGNATURE:
+        if (
+            len(signature) < 4
+            or signature[0] not in [BINARY_COIL, BINARY_RECEIVER]
+            or signature[2:] != BINARY_TAIL
+        ):
+            raise ValueError(
+                f"{self.cal_fn} is not a Phoenix binary coil calibration: it "
+                f"begins with {signature.hex(' ')}, where a coil calibration "
+                f"begins with {BINARY_COIL:02x}, the firmware generation and "
+                f"{BINARY_TAIL.hex(' ')}."
+            )
+        if signature[0] == BINARY_RECEIVER:
             raise ValueError(
                 f"{self.cal_fn} is a binary receiver calibration, which is not "
                 "read: it lacks the low-frequency curve and the phase delay that "
                 "EMpower adds on export. Use its EMpower JSON export (.rxcal.json)."
             )
-        if signature != SCAL_SIGNATURE:
-            raise ValueError(
-                f"{self.cal_fn} is not a Phoenix binary coil calibration: it "
-                f"begins with {signature.hex(' ')}, not {SCAL_SIGNATURE.hex(' ')}."
-            )
+        generation = signature[1]
         if len(data) < BINARY_HEADER_SIZE + BINARY_BLOCK_SIZE:
             raise ValueError(
                 f"{self.cal_fn} is cut short: {len(data)} bytes cannot hold the "
@@ -503,6 +534,14 @@ class PhoenixCalibration:
                 "is wrong or the file holds more than one channel."
             )
 
+        if generation not in BINARY_GENERATIONS:
+            seen = ", ".join(f"{value:02x}" for value in BINARY_GENERATIONS)
+            self.logger.warning(
+                f"{self.cal_fn} is a coil calibration of firmware generation "
+                f"{generation:02x}, which has not been seen before ({seen}); "
+                "its layout accounts for every byte, so it is read."
+            )
+
         latitude, longitude, altitude = struct.unpack_from("<3f", data, 111)
         instrument_model = self._get_binary_text(data, 125)
         return SimpleNamespace(
@@ -515,6 +554,9 @@ class PhoenixCalibration:
             longitude=longitude,
             altitude=altitude,
             timestamp_utc=struct.unpack_from("<I", data, 4)[0],
+            firmware_generation=generation,
+            timing_firmware=self._get_binary_text(data, 49),
+            sensor_model=self._get_binary_text(data, 69),
             num_channels=1,
             cal_data=[
                 SimpleNamespace(

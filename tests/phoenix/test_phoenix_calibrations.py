@@ -742,3 +742,208 @@ class TestPhoenixCalibrationBinary:
         with pytest.raises(ValueError, match=message) as error:
             PhoenixCalibration(binary_scal_file)
         assert binary_scal_file.name in str(error.value)
+
+
+# =============================================================================
+# Binary Calibrations of Every Firmware Generation
+# =============================================================================
+
+# the timing-board firmware text at byte 49 of the files of each generation
+GENERATION_FIRMWARE = {0x05: "00010029X", 0x06: "0001002FX", 0x07: "00010035X"}
+
+
+def coil_records(n_records):
+    """(frequency, real, imaginary) of a coil table of `n_records`, descending."""
+    freq = np.logspace(np.log10(10240.0), -5, n_records)
+    response = 28.0 * (1j * freq / 0.07) / (1 + 1j * freq / 0.07)
+    response /= 1 + 1j * freq / 5000.0
+    table = np.array([freq, response.real, response.imag], dtype=np.float32)
+    return [tuple(float(value) for value in record) for record in table.T]
+
+
+def generation_scal_bytes(generation, n_records, model="MTC-150"):
+    """Bytes of a coil calibration of `generation` holding `n_records`."""
+    data = bytearray(
+        binary_scal_bytes(
+            records=coil_records(n_records),
+            signature=bytes([0x05, generation, 0x00, 0x01]),
+        )
+    )
+    data[49:59] = (
+        GENERATION_FIRMWARE.get(generation, "00099999X").encode().ljust(10, b"\x00")
+    )
+    data[69:79] = model.encode().ljust(10, b"\x00")
+    return bytes(data)
+
+
+def generation_rxcal_bytes(generation, band_0_records=13):
+    """Bytes of a receiver calibration of `generation`, five channels."""
+    header = bytearray(256)
+    header[0:4] = bytes([0x06, generation, 0x00, 0x01])
+    struct.pack_into("<I", header, 4, 1600000000)
+    header[8:13] = b"10004"
+    header[125:132] = b"RMT03-D"
+    blocks = b""
+    for tag in [b"E1", b"E2", b"H1", b"H2", b"H3"]:
+        block = bytearray(72)
+        block[30:32] = tag
+        block[71] = 4
+        blocks += bytes(block)
+        for index, n_records in enumerate([band_0_records, 9, 10, 10]):
+            band = bytearray(12)
+            band[0] = index
+            band[11] = n_records
+            records = coil_records(n_records)
+            blocks += bytes(band)
+            blocks += b"".join(struct.pack("<3f20x", *record) for record in records)
+    return bytes(header) + blocks
+
+
+def scal_json(fn, n_records):
+    """Write the EMpower JSON export of a coil table of `n_records` to `fn`."""
+    records = np.array(sorted(coil_records(n_records)))
+    response = records[:, 1] + 1j * records[:, 2]
+    fn.write_text(
+        json.dumps(
+            {
+                "file_type": "sensor calibration",
+                "inst_serial": "10001",
+                "instrument_model": "RMT05",
+                "instrument_type": "MTU-8A",
+                "sensor_serial": "50001",
+                "timestamp_utc": 1600000000,
+                "num_channels": 1,
+                "cal_data": [
+                    {
+                        "tag": "H1",
+                        "num_of_responses": 1,
+                        "chan_data": [
+                            {
+                                "num_records": len(records),
+                                "freq_Hz": records[:, 0].tolist(),
+                                "magnitude": np.abs(response).tolist(),
+                                "phs_deg": np.degrees(np.angle(response)).tolist(),
+                            }
+                        ],
+                    }
+                ],
+            }
+        )
+    )
+    return fn
+
+
+class TestPhoenixCalibrationGenerations:
+    """Test the binary coil calibration of every firmware generation."""
+
+    @pytest.mark.parametrize("n_records", [68, 75], ids=["68 records", "75 records"])
+    @pytest.mark.parametrize("generation", [0x05, 0x06, 0x07], ids=["05", "06", "07"])
+    def test_coil_of_each_generation(self, tmp_path, generation, n_records):
+        """A coil file of each generation reads all its records and its header"""
+        model = "MTC-155" if n_records == 75 else "MTC-150"
+        fn = tmp_path / "50001_5F5E1000.scal"
+        fn.write_bytes(generation_scal_bytes(generation, n_records, model))
+        cal = PhoenixCalibration(fn)
+        records = np.array(sorted(coil_records(n_records)))
+        response = records[:, 1] + 1j * records[:, 2]
+
+        assert cal.obj.firmware_generation == generation
+        assert cal.obj.timing_firmware == GENERATION_FIRMWARE[generation]
+        assert cal.obj.sensor_model == model
+        assert cal.obj.inst_serial == "10001"
+        assert cal.obj.sensor_serial == "50001"
+        assert cal.obj.cal_data[0].chan_data[0].num_records == n_records
+        fap = cal.h1
+        assert fap.name == "coil_50001_response"
+        assert np.array_equal(fap.frequencies, records[:, 0])
+        assert np.allclose(fap.amplitudes, np.abs(response), rtol=1e-12)
+        assert np.allclose(fap.phases, np.angle(response), rtol=1e-12)
+
+    @pytest.mark.parametrize("generation", [0x05, 0x07], ids=["05", "07"])
+    def test_same_filter_as_json_export(self, tmp_path, generation):
+        """A coil file of another generation gives the filter of its JSON export"""
+        fn = tmp_path / "50001_5F5E1000.scal"
+        fn.write_bytes(generation_scal_bytes(generation, 75, "MTC-155"))
+        from_binary = PhoenixCalibration(fn).h1
+        json_fn = scal_json(tmp_path / "50001_5F5E1000.scal.json", 75)
+        from_json = PhoenixCalibration(json_fn).h1
+
+        for attr in ["name", "units_in", "units_out", "gain", "calibration_date"]:
+            assert getattr(from_binary, attr) == getattr(from_json, attr)
+        assert np.array_equal(from_binary.frequencies, from_json.frequencies)
+        assert np.allclose(from_binary.amplitudes, from_json.amplitudes, rtol=1e-12)
+        assert np.allclose(from_binary.phases, from_json.phases, rtol=1e-12)
+        assert np.allclose(
+            from_binary.complex_response(from_json.frequencies),
+            from_json.complex_response(from_json.frequencies),
+            rtol=1e-12,
+        )
+
+    def test_unknown_generation_read_with_warning(self, tmp_path):
+        """A generation not seen before is read when its layout fits, with a warning"""
+        from loguru import logger
+
+        fn = tmp_path / "50001_5F5E1000.scal"
+        fn.write_bytes(generation_scal_bytes(0x08, 75))
+        messages = []
+        handler = logger.add(lambda m: messages.append(str(m)), level="WARNING")
+        try:
+            cal = PhoenixCalibration(fn)
+        finally:
+            logger.remove(handler)
+        assert cal.obj.firmware_generation == 0x08
+        assert len(cal.h1.frequencies) == 75
+        assert any("generation 08" in m and fn.name in m for m in messages)
+
+    @pytest.mark.parametrize(
+        "generation, band_0_records", [(0x05, 13), (0x07, 14)], ids=["05", "07"]
+    )
+    def test_receiver_of_any_generation_refused(
+        self, tmp_path, generation, band_0_records
+    ):
+        """A receiver file of any generation gets the receiver message"""
+        fn = tmp_path / "10004_5F5E1000.rxcal"
+        fn.write_bytes(generation_rxcal_bytes(generation, band_0_records))
+        with pytest.raises(ValueError, match="binary receiver calibration") as error:
+            PhoenixCalibration(fn)
+        assert fn.name in str(error.value)
+        assert "low-frequency curve" in str(error.value)
+        assert ".rxcal.json" in str(error.value)
+
+    @pytest.mark.parametrize(
+        "signature",
+        [b"\x07\x07\x00\x01", b"\x05\x07\x01\x00", b"{\n  "],
+        ids=["07 07 00 01", "05 07 01 00", "JSON"],
+    )
+    def test_neither_kind_refused(self, tmp_path, signature):
+        """A file that is neither kind is refused, naming its first four bytes"""
+        fn = tmp_path / "50001_5F5E1000.scal"
+        fn.write_bytes(signature + generation_scal_bytes(0x07, 75)[4:])
+        with pytest.raises(ValueError, match="not a Phoenix binary coil") as error:
+            PhoenixCalibration(fn)
+        assert signature.hex(" ") in str(error.value)
+        assert "firmware generation" in str(error.value)
+
+    @pytest.mark.parametrize("generation", [0x05, 0x07], ids=["05", "07"])
+    @pytest.mark.parametrize(
+        "change, message",
+        [
+            (lambda data: data[:-1], "cut short or the record count"),
+            (lambda data: data[:-32], "cut short or the record count"),
+            (lambda data: data + bytes(1), "bytes after"),
+            (lambda data: data + bytes(32), "bytes after"),
+        ],
+        ids=[
+            "cut by one byte",
+            "cut by one record",
+            "padded by one byte",
+            "padded by one record",
+        ],
+    )
+    def test_cut_or_padded_refused(self, tmp_path, generation, change, message):
+        """A coil file of another generation that is cut or padded is refused"""
+        fn = tmp_path / "50001_5F5E1000.scal"
+        fn.write_bytes(change(generation_scal_bytes(generation, 75)))
+        with pytest.raises(ValueError, match=message) as error:
+            PhoenixCalibration(fn)
+        assert fn.name in str(error.value)
