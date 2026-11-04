@@ -447,6 +447,76 @@ def is_miniseed(fn: Union[str, Path]) -> bool:
     return len(head) >= 8 and head[:6].isdigit() and head[6:7] in MSEED_QUALITY
 
 
+class TraceOverlapError(ValueError):
+    """
+    A channel file whose traces overlap in time.
+
+    The one pattern of several traces in a PR6-24 channel file that is read
+    is the deployment test run (`_deployment_trace`): traces one after the
+    other, the last of them the record. Traces sharing instants are not
+    that, so the file is refused rather than read.
+    """
+
+
+def _trace_span(trace) -> str:
+    """Describe one trace as "<id> <start>, <samples> samples to <last sample>"."""
+    stats = trace.stats
+    return f"{trace.id} {stats.starttime}, {stats.npts} samples to {stats.endtime}"
+
+
+def _deployment_trace(stream, fn: Union[str, Path]):
+    """
+    Pick the deployment's record out of the traces of one channel file.
+
+    At deployment a PR6-24 is sometimes run for a little while, stopped and
+    run again, so the first file of a deployment can hold that test run
+    (under the logger's previous station and location codes) before the
+    record: the record starts at the LAST trace, and the earlier traces are
+    the test run, left out.
+
+    The traces are taken in start order. One trace is returned as it is.
+    With more, the last is returned and one WARNING names the file and every
+    trace (id, start, samples, last sample). Each trace has to start at or
+    after the end of the one before it (its last sample plus one sample
+    interval, to within half a sample); a file whose traces overlap is not a
+    test run and is refused. Pieces of one trace id are joined before this
+    (`read_edl_miniseed` merges them), so it is a change of id that gives a
+    file more than one trace.
+
+    :param stream: the traces of the file
+    :type stream: :class:`obspy.core.stream.Stream`
+    :param fn: the file, named in the messages
+    :type fn: str or :class:`pathlib.Path`
+    :return: the deployment's trace
+    :rtype: :class:`obspy.core.trace.Trace`
+    :raises TraceOverlapError: if traces of the file overlap in time
+    :raises ValueError: if the file holds no trace
+    """
+    name = Path(fn).name
+    traces = sorted(
+        stream, key=lambda trace: (trace.stats.starttime, trace.stats.endtime)
+    )
+    if not traces:
+        raise ValueError(f"{name} holds no miniSEED trace")
+    if len(traces) == 1:
+        return traces[0]
+
+    spans = "; ".join(_trace_span(trace) for trace in traces)
+    for earlier, later in zip(traces, traces[1:]):
+        end = earlier.stats.endtime + earlier.stats.delta
+        if later.stats.starttime < end - 0.5 * earlier.stats.delta:
+            raise TraceOverlapError(
+                f"{name} holds {len(traces)} traces that overlap in time, not a "
+                f"deployment test run before the record: {spans}"
+            )
+    logger.warning(
+        f"{name} holds {len(traces)} traces: the last ({traces[-1].id}) is the "
+        f"deployment's record, the {len(traces) - 1} before it the deployment "
+        f"test run, left out: {spans}"
+    )
+    return traces[-1]
+
+
 def read_edl_miniseed(fn: Union[str, Path]):
     """
     Read one miniSEED channel file.
@@ -455,10 +525,14 @@ def read_edl_miniseed(fn: Union[str, Path]):
     the header also carries the start time, sample rate and sample count, so
     none of those need to be guessed from the file name.
 
+    A file holding the deployment test run before the record gives the
+    record alone, from its own start (`_deployment_trace`).
+
     :param fn: path to a miniSEED EDL file
     :type fn: str or :class:`pathlib.Path`
     :return: samples, start time and sample rate
     :rtype: tuple of (:class:`numpy.ndarray`, datetime, float)
+    :raises TraceOverlapError: if traces of the file overlap in time
     """
     try:
         from obspy import read as obspy_read
@@ -469,8 +543,9 @@ def read_edl_miniseed(fn: Union[str, Path]):
 
     # the caller has already sniffed the magic, so skip the format cascade
     stream = obspy_read(Path(fn).as_posix(), format="MSEED")
+    # pieces of one trace id join; traces of different ids do not
     stream.merge(method=0)
-    trace = stream[0]
+    trace = _deployment_trace(stream, fn)
     start = trace.stats.starttime.datetime.replace(tzinfo=timezone.utc)
     return (
         trace.data.astype(float),
@@ -500,12 +575,58 @@ def parse_edl_station(path: Union[str, Path]) -> Optional[str]:
     return Path(path).stem[: match.start()].rstrip("_-") or None
 
 
+# The last miniSEED file counted, as one (key, answer) pair keyed by path,
+# size and modification time, so that count_samples and
+# count_samples_and_start called in turn on one file read its headers once;
+# replaced whole, never updated in place
+_LAST_COUNTED: list = [None]
+
+
+def _miniseed_samples(fn: Union[str, Path]):
+    """
+    Count a miniSEED file's samples from its record headers, as the reader keeps them.
+
+    A file of one trace id gives the samples of every piece of it, and None.
+    A file of several ids gives the deployment's trace (`_deployment_trace`):
+    its samples and its start. The answer for the last file counted is kept,
+    so asking again for the same unchanged file does not read it again.
+
+    :param fn: path to a miniSEED EDL file
+    :type fn: str or :class:`pathlib.Path`
+    :return: samples, and the start of the deployment's trace or None
+    :rtype: tuple of (int, datetime or None)
+    """
+    from obspy import read as obspy_read
+
+    path = Path(fn)
+    stat = path.stat()
+    key = (str(path), stat.st_size, stat.st_mtime_ns)
+    last = _LAST_COUNTED[0]
+    if last is not None and last[0] == key:
+        return last[1]
+
+    stream = obspy_read(path.as_posix(), headonly=True)
+    # a header-only read cannot be merged, so pieces of one id stay apart
+    # here: the test run is a change of id
+    if len({trace.id for trace in stream}) > 1:
+        trace = _deployment_trace(stream, fn)
+        start = trace.stats.starttime.datetime.replace(tzinfo=timezone.utc)
+        value = (int(trace.stats.npts), start)
+    else:
+        value = (int(sum(trace.stats.npts for trace in stream)), None)
+    _LAST_COUNTED[0] = (key, value)
+    return value
+
+
 def count_samples(fn: Union[str, Path]) -> int:
     """
     Count samples in an EDL file, whichever format it is in.
 
     ASCII holds one value per line. miniSEED carries the count in its record
-    headers, which is read without unpacking the data.
+    headers, which is read without unpacking the data. A miniSEED file holding
+    the deployment test run before the record counts the record alone
+    (`_deployment_trace`), the samples `read_edl_miniseed` returns; where they
+    start is given by `count_samples_and_start`.
 
     An empty file is allowed to report zero. Bytes with no samples in them is
     not a data file at all and raises, because returning zero there puts a run
@@ -516,12 +637,10 @@ def count_samples(fn: Union[str, Path]) -> int:
     :return: number of samples
     :rtype: int
     :raises ValueError: if the file holds bytes but no samples
+    :raises TraceOverlapError: if traces of a miniSEED file overlap in time
     """
     if is_miniseed(fn):
-        from obspy import read as obspy_read
-
-        stream = obspy_read(Path(fn).as_posix(), headonly=True)
-        return int(sum(trace.stats.npts for trace in stream))
+        return _miniseed_samples(fn)[0]
 
     total = 0
     with open(fn, "rb") as data_file:
@@ -535,6 +654,31 @@ def count_samples(fn: Union[str, Path]) -> int:
         raise ValueError(f"{Path(fn).name} holds bytes but no samples")
 
     return total
+
+
+def count_samples_and_start(fn: Union[str, Path]):
+    """
+    Count samples in an EDL file, with their start when it is not the file's.
+
+    The count is `count_samples`. The start is None unless the file is
+    miniSEED holding the deployment test run before the record
+    (`_deployment_trace`): then it is the start of the record's trace, later
+    than the stamp in the file name, and the samples counted run from there.
+    The headers are read once for both (`_miniseed_samples` keeps the last
+    file's answer), so a caller planning runs from the file names can count
+    and place such a file where the reader will at the cost of one read.
+
+    :param fn: path to an EDL data file
+    :type fn: str or :class:`pathlib.Path`
+    :return: samples, and the record's start or None
+    :rtype: tuple of (int, datetime or None)
+    :raises ValueError: if the file holds bytes but no samples
+    :raises TraceOverlapError: if traces of a miniSEED file overlap in time
+    """
+    samples = count_samples(fn)
+    if is_miniseed(fn):
+        return samples, _miniseed_samples(fn)[1]
+    return samples, None
 
 
 def snap_sample_rate(rate: float, tolerance: float = 0.02) -> Optional[float]:
@@ -846,6 +990,9 @@ class UoADataReader:
                 all_data.append(data)
                 self.logger.debug(f"Read {len(data)} samples from {file_path.name}")
 
+            except TraceOverlapError:
+                # not skipped: the files after it would be dated early
+                raise
             except Exception as e:
                 self.logger.error(f"Error reading {file_path}: {e}")
                 continue
