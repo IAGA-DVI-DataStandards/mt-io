@@ -1450,8 +1450,9 @@ class UoAReader:
 
         :param component: component name ('hx', 'hy' or 'hz')
         :type component: str
-        :return: channel response, or None if a .rsp file is missing
+        :return: channel response, or None if no .rsp file is given
         :rtype: :class:`mt_metadata.timeseries.filters.ChannelResponse` or None
+        :raises ValueError: if a .rsp file given cannot be read
         """
         filters = []
 
@@ -1490,9 +1491,11 @@ class UoAReader:
                     # the table already holds the sensitivity, it just stops at
                     # milliVolt while the logger records microVolt
                     filters.append(create_mv_to_uv_filter())
-            except Exception as e:
-                self.logger.error(f"Error reading calibration file {cal_fn}: {e}")
-                return None
+            except Exception as error:
+                # a channel without its response is worse than no channel
+                raise ValueError(
+                    f"Cannot read the {component} coil response {cal_fn}: {error}"
+                ) from error
         else:
             raise ValueError(f"Unknown sensor type: {self.sensor_type}")
 

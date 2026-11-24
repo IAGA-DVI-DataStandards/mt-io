@@ -149,6 +149,35 @@ class TestLEMI120Chain:
         assert response.units_in == "nanoTesla"
         assert response.units_out == "microVolt"
 
+    def test_unreadable_coil_file_raises(self, tmp_path):
+        """A coil file that does not read raises, naming the channel"""
+        write_edl(tmp_path, ["240101000000"], n_samples=100)
+        bad = tmp_path / "broken.rsp"
+        bad.write_text("B\nfreq amp phas\nnot a number\n")
+        with pytest.raises(ValueError, match="hx coil response"):
+            read(
+                sorted(tmp_path.glob("TEST01_*")),
+                sample_rate=1000.0,
+                sensor_type="lemi120",
+                calibration_fn_bx=bad,
+                calibration_fn_by=bad,
+                calibration_fn_bz=bad,
+            )
+
+    def test_missing_coil_file_raises(self, tmp_path):
+        """A path to a coil file that does not exist raises, naming the channel"""
+        write_edl(tmp_path, ["240101000000"], n_samples=100)
+        missing = tmp_path / "missing.rsp"
+        with pytest.raises(ValueError, match="hx coil response"):
+            read(
+                sorted(tmp_path.glob("TEST01_*")),
+                sample_rate=1000.0,
+                sensor_type="lemi120",
+                calibration_fn_bx=missing,
+                calibration_fn_by=missing,
+                calibration_fn_bz=missing,
+            )
+
 
 class TestChannelGain:
     def _run(self, tmp_path, **kwargs):
