@@ -76,6 +76,15 @@ class TestContiguity:
         with pytest.raises(ValueError, match="EY: starts at TEST01_240101000006.EY"):
             read(sorted(tmp_path.glob("TEST01_*")))
 
+    def test_channel_one_second_late_at_one_hertz(self, tmp_path):
+        """At 1 Hz a channel stamped one second after the others is refused"""
+        write_edl(
+            tmp_path, ["240101000000", "240101000006"], CHANNELS[:-1], n_samples=6
+        )
+        write_edl(tmp_path, ["240101000001", "240101000007"], ["EY"], n_samples=6)
+        with pytest.raises(ValueError, match="EY: starts at TEST01_240101000001.EY"):
+            read(sorted(tmp_path.glob("TEST01_*")), sample_rate=1.0)
+
     def test_directory_with_a_gap(self, tmp_path):
         """A folder with a gap is refused and the message points at UoACollection"""
         write_edl(tmp_path, ["240101000000", "240101000100"])

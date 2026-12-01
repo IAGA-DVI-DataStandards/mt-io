@@ -761,11 +761,14 @@ def find_discontinuities(channel_files: dict, sample_rate: float) -> List[str]:
 
     Each channel's files are joined end to end and dated from the first
     stamp, so every file has to start where the previous one ends, and every
-    channel has to start with the others. A tolerance of two samples absorbs
-    rounding in the stamps, as in :class:`UoACollection`. Files without a
-    stamp cannot be checked and are left out.
+    channel has to start with the others. A file starts at the start given
+    with it, the miniSEED header's, or else at the stamp in its name. A
+    tolerance of two samples absorbs rounding in the stamps, as in
+    :class:`UoACollection`. Files without a start cannot be checked and are
+    left out.
 
-    :param channel_files: channel -> list of (path, samples read) per file
+    :param channel_files: channel -> list of (path, samples read) or
+     (path, samples read, start or None) per file
     :type channel_files: dict
     :param sample_rate: sample rate of the files in Hz
     :type sample_rate: float
@@ -775,14 +778,12 @@ def find_discontinuities(channel_files: dict, sample_rate: float) -> List[str]:
     tolerance = 2.0 / sample_rate
     problems, starts = [], {}
     for channel, files in channel_files.items():
-        stamped = sorted(
-            (
-                (parse_edl_timestamp(fn), Path(fn), n)
-                for fn, n in files
-                if parse_edl_timestamp(fn)
-            ),
-            key=lambda item: item[0],
-        )
+        stamped = []
+        for fn, n, *given in files:
+            start = (given[0] if given else None) or parse_edl_timestamp(fn)
+            if start is not None:
+                stamped.append((start, Path(fn), n))
+        stamped.sort(key=lambda item: item[0])
         if not stamped:
             continue
         starts[channel] = stamped[0]
@@ -880,7 +881,8 @@ class UoADataReader:
         self.files: List[Path] = []
         # (start, sample_rate) per file, filled in for miniSEED
         self.segments: List[tuple] = []
-        # (path, samples) per ASCII file read
+        # (path, samples, start) per file read; start is the miniSEED
+        # header's, None for ASCII, which is dated from its name
         self.lengths: List[tuple] = []
         self.logger = logger
 
@@ -981,11 +983,12 @@ class UoADataReader:
                 if is_miniseed(file_path):
                     data, start, rate = read_edl_miniseed(file_path)
                     self.segments.append((start, rate))
+                    self.lengths.append((file_path, len(data), start))
                 else:
                     data = np.loadtxt(file_path, dtype=float, comments=None)
                     if data.ndim > 1:
                         data = data.flatten()
-                    self.lengths.append((file_path, len(data)))
+                    self.lengths.append((file_path, len(data), None))
 
                 all_data.append(data)
                 self.logger.debug(f"Read {len(data)} samples from {file_path.name}")
@@ -1347,7 +1350,7 @@ class UoAReader:
             stamps = [
                 stamp
                 for lengths in channel_lengths.values()
-                for stamp in (parse_edl_timestamp(f) for f, _ in lengths)
+                for stamp in (parse_edl_timestamp(f) for f, *_ in lengths)
                 if stamp is not None
             ]
         self.start_time = min(stamps) if stamps else None
