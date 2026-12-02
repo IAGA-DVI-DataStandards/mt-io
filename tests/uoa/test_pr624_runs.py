@@ -16,6 +16,7 @@ from mt_io.uoa import read_uoa
 CHANNELS = ["BX", "BY", "BZ", "EX", "EY"]
 SAMPLE_RATE = 10.0
 N_SAMPLES = 60  # 6 s per file at 10 Hz
+BAD = "not a number\n"  # a data file that will not parse
 
 
 def write_edl(directory: Path, stamps, channels=CHANNELS, n_samples=N_SAMPLES):
@@ -90,6 +91,31 @@ class TestContiguity:
         write_edl(tmp_path, ["240101000000", "240101000100"])
         with pytest.raises(ValueError, match="UoACollection"):
             read(tmp_path)
+
+    def test_unreadable_file_mid_run(self, tmp_path):
+        """An EX file that will not parse mid-run is named in the refusal"""
+        write_edl(tmp_path, ["240101000000", "240101000006", "240101000012"])
+        (tmp_path / "TEST01_240101000006.EX").write_text(BAD)
+        with pytest.raises(ValueError) as error:
+            read(sorted(tmp_path.glob("TEST01_*")))
+        message = str(error.value)
+        assert "EX: TEST01_240101000006.EX could not be read" in message
+        assert "EX: 6.0 s missing" in message
+        assert "BX" not in message
+
+    def test_unreadable_last_file_of_a_channel(self, tmp_path):
+        """A last EX file that will not parse is refused, not cut off without a word"""
+        write_edl(tmp_path, ["240101000000", "240101000006", "240101000012"])
+        (tmp_path / "TEST01_240101000012.EX").write_text(BAD)
+        with pytest.raises(ValueError, match="EX: TEST01_240101000012.EX could not"):
+            read(sorted(tmp_path.glob("TEST01_*")))
+
+    def test_unreadable_only_file_of_a_channel(self, tmp_path):
+        """A channel whose one file will not parse is refused, not left out"""
+        write_edl(tmp_path, ["240101000000"])
+        (tmp_path / "TEST01_240101000000.EY").write_text(BAD)
+        with pytest.raises(ValueError, match="EY: TEST01_240101000000.EY could not"):
+            read(sorted(tmp_path.glob("TEST01_*")))
 
 
 def write_rsp(path: Path) -> Path:

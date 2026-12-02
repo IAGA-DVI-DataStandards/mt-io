@@ -765,7 +765,9 @@ def find_discontinuities(channel_files: dict, sample_rate: float) -> List[str]:
     with it, the miniSEED header's, or else at the stamp in its name. A
     tolerance of two samples absorbs rounding in the stamps, as in
     :class:`UoACollection`. Files without a start cannot be checked and are
-    left out.
+    left out. A file given with None for its samples could not be read: it
+    is a break of its own, and the files either side of it are checked
+    against each other.
 
     :param channel_files: channel -> list of (path, samples read) or
      (path, samples read, start or None) per file
@@ -780,6 +782,9 @@ def find_discontinuities(channel_files: dict, sample_rate: float) -> List[str]:
     for channel, files in channel_files.items():
         stamped = []
         for fn, n, *given in files:
+            if n is None:
+                problems.append(f"{channel}: {Path(fn).name} could not be read")
+                continue
             start = (given[0] if given else None) or parse_edl_timestamp(fn)
             if start is not None:
                 stamped.append((start, Path(fn), n))
@@ -881,8 +886,9 @@ class UoADataReader:
         self.files: List[Path] = []
         # (start, sample_rate) per file, filled in for miniSEED
         self.segments: List[tuple] = []
-        # (path, samples, start) per file read; start is the miniSEED
-        # header's, None for ASCII, which is dated from its name
+        # (path, samples, start) per file; start is the miniSEED header's,
+        # None for ASCII, which is dated from its name; samples is None for a
+        # file that could not be read
         self.lengths: List[tuple] = []
         self.logger = logger
 
@@ -964,7 +970,9 @@ class UoADataReader:
             - ASCII text, one sample per line
             - Values in microVolt (uV)
             - No header
-            - a file that will not parse is skipped, with an error logged
+            - a file that will not parse is skipped, with an error logged,
+              and listed in ``lengths`` with None samples, so that
+              :class:`UoAReader` refuses the set
         """
         files = self.find_files()
         self.files = files
@@ -998,6 +1006,7 @@ class UoADataReader:
                 raise
             except Exception as e:
                 self.logger.error(f"Error reading {file_path}: {e}")
+                self.lengths.append((file_path, None, None))
                 continue
 
         if not all_data:
@@ -1267,6 +1276,9 @@ class UoAReader:
         for channel in channels:
             reader = UoADataReader(channel, self.data_path, self.station_prefix)
             data = reader.read()
+            # kept for the run check even when nothing could be read
+            if reader.lengths:
+                channel_lengths[channel] = reader.lengths
 
             if len(data) == 0:
                 self.logger.warning(f"No data found for channel {channel}")
@@ -1275,7 +1287,6 @@ class UoAReader:
             channel_data[channel] = data
             channel_files[channel] = reader.files
             channel_segments[channel] = reader.segments
-            channel_lengths[channel] = reader.lengths
 
         # Check we have data
         if not channel_data:
@@ -1350,7 +1361,7 @@ class UoAReader:
             stamps = [
                 stamp
                 for lengths in channel_lengths.values()
-                for stamp in (parse_edl_timestamp(f) for f, *_ in lengths)
+                for stamp in (parse_edl_timestamp(f) for f, n, *_ in lengths if n)
                 if stamp is not None
             ]
         self.start_time = min(stamps) if stamps else None
