@@ -40,6 +40,8 @@ the flat-band 400 mV/nT sensitivity is carried as a separate filter.
 
 """
 
+import io
+import os
 import re
 from collections import Counter
 from datetime import datetime, timezone
@@ -618,11 +620,53 @@ def _miniseed_samples(fn: Union[str, Path]):
     return value
 
 
+def edl_ascii_source(fn: Union[str, Path]):
+    """
+    Give what to parse of an ASCII EDL file, leaving out NUL padding at its end.
+
+    The logger can pad the last write of a file to a block boundary with NUL
+    bytes. When the file ends in NUL, the run of NUL bytes up to the end is
+    left out, with any line cut short before it, so that only complete lines
+    are parsed, as `count_samples` counts them, and a warning names the file.
+    A NUL followed by anything else is left in place, and the parse fails on
+    it as before. A file that does not end in NUL is given back as its path,
+    to be parsed as it always was.
+
+    :param fn: path to an ASCII EDL file
+    :type fn: str or :class:`pathlib.Path`
+    :return: the path, or the complete lines before the padding
+    :rtype: :class:`pathlib.Path` or :class:`io.BytesIO`
+    :raises ValueError: if nothing but padding and a part line is left
+    """
+    path = Path(fn)
+    with open(path, "rb") as data_file:
+        data_file.seek(0, os.SEEK_END)
+        if data_file.tell() == 0:
+            return path
+        data_file.seek(-1, os.SEEK_END)
+        if data_file.read(1) != b"\x00":
+            return path
+        data_file.seek(0)
+        raw = data_file.read()
+
+    kept = raw.rstrip(b"\x00")
+    kept = kept[: kept.rfind(b"\n") + 1]
+    if not kept:
+        raise ValueError(f"{path.name} holds bytes but no samples")
+    logger.warning(
+        f"{path.name} ends in NUL padding: {len(raw) - len(kept)} bytes left out, "
+        "with any line cut short before them"
+    )
+    return io.BytesIO(kept)
+
+
 def count_samples(fn: Union[str, Path]) -> int:
     """
     Count samples in an EDL file, whichever format it is in.
 
-    ASCII holds one value per line. miniSEED carries the count in its record
+    ASCII holds one value per line, and NUL padding at the end holds no line,
+    so the count is the complete lines `edl_ascii_source` gives the reader.
+    miniSEED carries the count in its record
     headers, which is read without unpacking the data. A miniSEED file holding
     the deployment test run before the record counts the record alone
     (`_deployment_trace`), the samples `read_edl_miniseed` returns; where they
@@ -993,7 +1037,9 @@ class UoADataReader:
                     self.segments.append((start, rate))
                     self.lengths.append((file_path, len(data), start))
                 else:
-                    data = np.loadtxt(file_path, dtype=float, comments=None)
+                    data = np.loadtxt(
+                        edl_ascii_source(file_path), dtype=float, comments=None
+                    )
                     if data.ndim > 1:
                         data = data.flatten()
                     self.lengths.append((file_path, len(data), None))

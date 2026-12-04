@@ -118,6 +118,94 @@ class TestContiguity:
             read(sorted(tmp_path.glob("TEST01_*")))
 
 
+class TestNULPadding:
+    """ASCII files whose last write was padded with NUL bytes to a block"""
+
+    def _warnings(self, action):
+        from loguru import logger
+
+        messages = []
+        handler = logger.add(lambda m: messages.append(str(m)), level="WARNING")
+        try:
+            result = action()
+        finally:
+            logger.remove(handler)
+        return result, messages
+
+    def _pad(self, path: Path, body: bytes = None):
+        """Rewrite `path` as `body` (its own bytes by default) and NUL padding"""
+        body = path.read_bytes() if body is None else body
+        path.write_bytes(body + bytes(4096 - len(body) % 4096))
+
+    def test_padded_file_reads(self, tmp_path):
+        """Complete lines then NUL padding read as without it, with a warning"""
+        from mt_io.uoa.pr624 import count_samples
+
+        write_edl(tmp_path, ["240101000000"])
+        padded = tmp_path / "TEST01_240101000000.EX"
+        self._pad(padded)
+        assert count_samples(padded) == N_SAMPLES
+        run, messages = self._warnings(lambda: read(sorted(tmp_path.glob("TEST01_*"))))
+        assert run.dataset.sizes["time"] == N_SAMPLES
+        np.testing.assert_array_equal(run.ex.ts, run.ey.ts)
+        assert any("TEST01_240101000000.EX ends in NUL padding" in m for m in messages)
+
+    def test_padded_file_mid_run(self, tmp_path):
+        """A padded EX file in the middle of three reads as one run"""
+        write_edl(tmp_path, ["240101000000", "240101000006", "240101000012"])
+        self._pad(tmp_path / "TEST01_240101000006.EX")
+        run = read(sorted(tmp_path.glob("TEST01_*")))
+        assert run.dataset.sizes["time"] == 3 * N_SAMPLES
+
+    def test_nul_inside_the_data_is_refused(self, tmp_path):
+        """NUL bytes with data after them are not padding: the file is refused"""
+        write_edl(tmp_path, ["240101000000", "240101000006", "240101000012"])
+        middle = tmp_path / "TEST01_240101000006.EX"
+        lines = middle.read_bytes().splitlines(keepends=True)
+        half = len(lines) // 2
+        self._pad(middle, b"".join(lines[:half]) + bytes(64) + b"".join(lines[half:]))
+        with pytest.raises(
+            ValueError, match="TEST01_240101000006.EX could not be read"
+        ):
+            read(sorted(tmp_path.glob("TEST01_*")))
+
+    def test_all_nul_file_is_refused(self, tmp_path):
+        """A file of NUL bytes alone holds no samples and is refused"""
+        from mt_io.uoa.pr624 import count_samples
+
+        write_edl(tmp_path, ["240101000000"])
+        empty = tmp_path / "TEST01_240101000000.EY"
+        empty.write_bytes(bytes(4096))
+        with pytest.raises(ValueError, match="holds bytes but no samples"):
+            count_samples(empty)
+        with pytest.raises(
+            ValueError, match="TEST01_240101000000.EY could not be read"
+        ):
+            read(sorted(tmp_path.glob("TEST01_*")))
+
+    def test_line_cut_short_before_padding(self, tmp_path):
+        """A part line before the padding is left out and not counted"""
+        from mt_io.uoa.pr624 import count_samples
+
+        write_edl(tmp_path, ["240101000000"])
+        cut = tmp_path / "TEST01_240101000000.EX"
+        lines = cut.read_bytes().splitlines(keepends=True)
+        self._pad(cut, b"".join(lines[:-1]) + b"99")
+        assert count_samples(cut) == N_SAMPLES - 1
+        run = read(sorted(tmp_path.glob("TEST01_*")))
+        assert run.dataset.sizes["time"] == N_SAMPLES - 1
+        assert 99.0 not in run.ex.ts
+
+    def test_no_final_newline_unchanged(self, tmp_path):
+        """A file without NUL and without a final newline reads as it did"""
+        write_edl(tmp_path, ["240101000000"])
+        last = tmp_path / "TEST01_240101000000.EX"
+        last.write_bytes(last.read_bytes().rstrip())
+        run = read(sorted(tmp_path.glob("TEST01_*")))
+        assert run.dataset.sizes["time"] == N_SAMPLES
+        np.testing.assert_array_equal(run.ex.ts, run.ey.ts)
+
+
 def write_rsp(path: Path) -> Path:
     """A normalized coil response table, amplitude about 1 in the pass band"""
     freqs = np.logspace(-3, 3, 25)
