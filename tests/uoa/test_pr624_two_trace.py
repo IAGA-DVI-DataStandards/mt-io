@@ -19,8 +19,9 @@ count_samples does not count those 34,200, if no warning names both traces,
 if a file of one trace (or of two abutting pieces of one id) reads or counts
 differently from before or warns, if a file whose traces overlap is read
 instead of refused, if a test run ending 60 s before the record does not
-read as the record, or if read_uoa does not start a run at the record's
-first sample.
+read as the record, if read_uoa does not start a run at the record's
+first sample, or if UoACollection does not list the first file from the
+record and the two files as one run.
 """
 
 from datetime import datetime, timezone
@@ -269,3 +270,35 @@ class TestRun:
                 dipole_length_ey=50.0,
                 sensor_type="bartington",
             )
+
+
+class TestCollection:
+    """UoACollection lists the first file from the record, as it is read"""
+
+    def listing(self, directory):
+        from mt_io.uoa import UoACollection
+
+        TestRun().write_site(directory)
+        collection = UoACollection(directory)
+        collection.sample_rate = RATE
+        return collection.to_dataframe()
+
+    def test_first_file_is_listed_from_the_record(self, tmp_path):
+        df = self.listing(tmp_path)
+        first = df[df.fn.map(lambda fn: "140822050000" in fn.name)]
+        assert len(first) == len(TestRun.CHANNELS)
+        assert set(first.n_samples) == {RECORD_N}
+        assert {str(start)[:19] for start in first.start} == {"2014-08-22 05:03:00"}
+        assert {str(end)[:19] for end in first.end} == {"2014-08-22 06:00:00"}
+
+    def test_the_record_is_one_run(self, tmp_path):
+        """Dated from its name the first file ends short of the next one"""
+        df = self.listing(tmp_path)
+        assert df.run.nunique() == 1
+        assert str(df.start.min())[:19] == "2014-08-22 05:03:00"
+
+    def test_a_one_trace_file_is_listed_from_its_name(self, tmp_path):
+        df = self.listing(tmp_path)
+        second = df[df.fn.map(lambda fn: "140822060000" in fn.name)]
+        assert set(second.n_samples) == {36000}
+        assert {str(start)[:19] for start in second.start} == {"2014-08-22 06:00:00"}

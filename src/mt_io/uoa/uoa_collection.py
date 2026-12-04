@@ -22,7 +22,7 @@ import pandas as pd
 
 from mt_io.collection import Collection
 from mt_io.uoa.pr624 import (
-    count_samples,
+    count_samples_and_start,
     infer_sample_rate,
     parse_edl_station,
     parse_edl_timestamp,
@@ -190,10 +190,14 @@ class UoACollection(Collection):
                     continue
 
                 try:
-                    n_samples = count_samples(fn)
+                    n_samples, record_start = count_samples_and_start(fn)
                 except ValueError as error:
                     self.logger.warning(f"{error}, skipping")
                     continue
+                # a miniSEED file holding the deployment test run before the
+                # record is listed from the record, where the reader starts it
+                if record_start is not None:
+                    start = record_start
 
                 # EDL prefixes each file with the station id, so a rename part
                 # way through a deployment stays visible here. The separating
