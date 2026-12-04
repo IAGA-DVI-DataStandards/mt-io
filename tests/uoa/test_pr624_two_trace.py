@@ -20,8 +20,10 @@ if a file of one trace (or of two abutting pieces of one id) reads or counts
 differently from before or warns, if a file whose traces overlap is read
 instead of refused, if a test run ending 60 s before the record does not
 read as the record, if read_uoa does not start a run at the record's
-first sample, or if UoACollection does not list the first file from the
-record and the two files as one run.
+first sample, if UoACollection does not list the first file from the
+record and the two files as one run, or if a file whose pieces of the
+record's id overlap or leave a gap is read or counted instead of refused
+(a test run in two pieces before the record must still read).
 """
 
 from datetime import datetime, timezone
@@ -210,6 +212,78 @@ class TestOneTrace:
         assert np.array_equal(data, np.arange(36000, dtype=float))
         assert count_samples(fn) == 36000
         assert messages == []
+
+
+class TestPiecesOfOneId:
+    """Pieces of the trace that is read have to join, for the read and the count"""
+
+    def pieces(self, directory, second_start, second_n=18000):
+        return write_mseed(
+            directory / "TST078b_140822060000.BX",
+            [
+                make_trace(RECORD_ID, "2014-08-22T06:00:00", 18000, 0),
+                make_trace(RECORD_ID, second_start, second_n, 18000),
+            ],
+        )
+
+    def test_overlapping_pieces_are_refused(self, tmp_path):
+        # the second piece starts 600 s before the end of the first
+        fn = self.pieces(tmp_path, "2014-08-22T06:20:00")
+        for action in (read_edl_miniseed, count_samples):
+            with pytest.raises(ValueError, match="overlap in time") as error:
+                action(fn)
+            assert fn.name in str(error.value) and RECORD_ID in str(error.value)
+
+    def test_a_piece_inside_another_is_refused(self, tmp_path):
+        fn = self.pieces(tmp_path, "2014-08-22T06:10:00", second_n=600)
+        for action in (read_edl_miniseed, count_samples):
+            with pytest.raises(ValueError, match="overlap in time"):
+                action(fn)
+
+    def test_pieces_with_a_gap_are_refused(self, tmp_path):
+        # the second piece starts 600 s after the end of the first
+        fn = self.pieces(tmp_path, "2014-08-22T06:40:00")
+        for action in (read_edl_miniseed, count_samples):
+            with pytest.raises(ValueError, match="gap between them") as error:
+                action(fn)
+            assert fn.name in str(error.value) and RECORD_ID in str(error.value)
+
+    def test_a_test_run_in_two_pieces_is_still_left_out(self, tmp_path):
+        """Only the trace that is read is checked"""
+        fn = write_mseed(
+            tmp_path / "TST078b_140822050000.BX",
+            [
+                make_trace(TEST_ID, "2014-08-22T05:00:00", 300, -50_000),
+                make_trace(TEST_ID, "2014-08-22T05:01:00", 600, -40_000),
+                make_trace(RECORD_ID, RECORD_START, RECORD_N, 1_000_000),
+            ],
+        )
+        data, start, _ = read_edl_miniseed(fn)
+        assert (data.size, start) == (RECORD_N, utc(RECORD_START))
+        assert np.array_equal(data, 1_000_000 + np.arange(RECORD_N, dtype=float))
+        assert count_samples(fn) == RECORD_N
+
+    def test_run_with_such_a_file_is_refused(self, tmp_path):
+        """Not skipped as unreadable: the error names the pieces"""
+        from mt_io.uoa import read_uoa
+
+        for channel in TestRun.CHANNELS:
+            cid = RECORD_ID[:-2] + channel.lower()
+            write_mseed(
+                tmp_path / f"TST078b_140822060000.{channel}",
+                [
+                    make_trace(cid, "2014-08-22T06:00:00", 18000, 0),
+                    make_trace(cid, "2014-08-22T06:40:00", 18000, 18000),
+                ],
+            )
+        with pytest.raises(ValueError, match="gap between them"):
+            read_uoa(
+                sorted(tmp_path.glob("TST078b_*")),
+                station_id="TST078b",
+                dipole_length_ex=50.0,
+                dipole_length_ey=50.0,
+                sensor_type="bartington",
+            )
 
 
 class TestRun:

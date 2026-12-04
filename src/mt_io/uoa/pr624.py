@@ -460,6 +460,16 @@ class TraceOverlapError(ValueError):
     """
 
 
+class TraceGapError(ValueError):
+    """
+    A channel file whose pieces of one trace id leave a gap between them.
+
+    The samples of one id are read as one run of samples from the start of
+    the first piece, so pieces that do not follow one another cannot be
+    returned as they stand, and the file is refused rather than read.
+    """
+
+
 def _trace_span(trace) -> str:
     """Describe one trace as "<id> <start>, <samples> samples to <last sample>"."""
     stats = trace.stats
@@ -519,6 +529,52 @@ def _deployment_trace(stream, fn: Union[str, Path]):
     return traces[-1]
 
 
+def _check_pieces(stream, fn: Union[str, Path]) -> None:
+    """
+    Refuse a channel file whose pieces of the trace that is read do not join.
+
+    A miniSEED file can hold one trace id in several pieces. Taken in start
+    order, each piece has to start one sample interval after the last sample
+    of the one before it, to within half a sample. obspy's merge would
+    otherwise mask the samples two pieces share, or the samples missing
+    between them, and the masked values would be returned as data.
+
+    The id checked is the one that is read, that of the piece starting last
+    (`_deployment_trace`). Pieces of a deployment test run before it are
+    left out of the read and are not checked.
+
+    :param stream: the traces of the file, read with or without their data
+    :type stream: :class:`obspy.core.stream.Stream`
+    :param fn: the file, named in the messages
+    :type fn: str or :class:`pathlib.Path`
+    :raises TraceOverlapError: if pieces of one id overlap in time
+    :raises TraceGapError: if pieces of one id leave a gap
+    """
+    if len(stream) < 2:
+        return
+
+    def span(trace):
+        return (trace.stats.starttime, trace.stats.endtime)
+
+    trace_id = max(stream, key=span).id
+    traces = sorted((trace for trace in stream if trace.id == trace_id), key=span)
+    for earlier, later in zip(traces, traces[1:]):
+        end = earlier.stats.endtime + earlier.stats.delta
+        step = later.stats.starttime - end
+        if abs(step) <= 0.5 * earlier.stats.delta:
+            continue
+        spans = "; ".join(_trace_span(trace) for trace in traces)
+        if step < 0:
+            raise TraceOverlapError(
+                f"{Path(fn).name} holds pieces of {trace_id} that overlap in "
+                f"time: {spans}"
+            )
+        raise TraceGapError(
+            f"{Path(fn).name} holds pieces of {trace_id} with a gap between "
+            f"them: {spans}"
+        )
+
+
 def read_edl_miniseed(fn: Union[str, Path]):
     """
     Read one miniSEED channel file.
@@ -528,13 +584,16 @@ def read_edl_miniseed(fn: Union[str, Path]):
     none of those need to be guessed from the file name.
 
     A file holding the deployment test run before the record gives the
-    record alone, from its own start (`_deployment_trace`).
+    record alone, from its own start (`_deployment_trace`). A file whose
+    pieces of one trace id overlap or leave a gap is refused
+    (`_check_pieces`).
 
     :param fn: path to a miniSEED EDL file
     :type fn: str or :class:`pathlib.Path`
     :return: samples, start time and sample rate
     :rtype: tuple of (:class:`numpy.ndarray`, datetime, float)
     :raises TraceOverlapError: if traces of the file overlap in time
+    :raises TraceGapError: if pieces of one trace id leave a gap
     """
     try:
         from obspy import read as obspy_read
@@ -546,6 +605,7 @@ def read_edl_miniseed(fn: Union[str, Path]):
     # the caller has already sniffed the magic, so skip the format cascade
     stream = obspy_read(Path(fn).as_posix(), format="MSEED")
     # pieces of one trace id join; traces of different ids do not
+    _check_pieces(stream, fn)
     stream.merge(method=0)
     trace = _deployment_trace(stream, fn)
     start = trace.stats.starttime.datetime.replace(tzinfo=timezone.utc)
@@ -588,7 +648,8 @@ def _miniseed_samples(fn: Union[str, Path]):
     """
     Count a miniSEED file's samples from its record headers, as the reader keeps them.
 
-    A file of one trace id gives the samples of every piece of it, and None.
+    A file of one trace id gives the samples of every piece of it, and None;
+    its pieces have to join, as for the read (`_check_pieces`).
     A file of several ids gives the deployment's trace (`_deployment_trace`):
     its samples and its start. The answer for the last file counted is kept,
     so asking again for the same unchanged file does not read it again.
@@ -608,6 +669,7 @@ def _miniseed_samples(fn: Union[str, Path]):
         return last[1]
 
     stream = obspy_read(path.as_posix(), headonly=True)
+    _check_pieces(stream, fn)
     # a header-only read cannot be merged, so pieces of one id stay apart
     # here: the test run is a change of id
     if len({trace.id for trace in stream}) > 1:
@@ -682,6 +744,7 @@ def count_samples(fn: Union[str, Path]) -> int:
     :rtype: int
     :raises ValueError: if the file holds bytes but no samples
     :raises TraceOverlapError: if traces of a miniSEED file overlap in time
+    :raises TraceGapError: if pieces of one miniSEED trace id leave a gap
     """
     if is_miniseed(fn):
         return _miniseed_samples(fn)[0]
@@ -1047,7 +1110,7 @@ class UoADataReader:
                 all_data.append(data)
                 self.logger.debug(f"Read {len(data)} samples from {file_path.name}")
 
-            except TraceOverlapError:
+            except (TraceOverlapError, TraceGapError):
                 # not skipped: the files after it would be dated early
                 raise
             except Exception as e:
