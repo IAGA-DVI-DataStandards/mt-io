@@ -147,6 +147,18 @@ class TestCollection:
         assert any("1600000583.B423" in m for m in skipped)
         assert any("1600000585.B423" in m for m in skipped)
 
+    def test_only_blank_headers_gives_no_runs(self, tmp_path):
+        """A folder of blank header files lists nothing and gives no runs"""
+        from mt_io.lemi import LEMICollection
+
+        (tmp_path / "1600000583.B423").write_bytes(bytes(1024 + 2000 * 30))
+        (tmp_path / "1600000585.B423").write_bytes(b"")
+        lc = LEMICollection(tmp_path, file_ext=["B423"])
+        df = lc.to_dataframe()
+        assert len(df) == 0
+        assert "station" in df.columns
+        assert lc.get_runs(sample_rates=None) == {}
+
     def test_garbled_header_raises(self, tmp_path):
         """A header that is there but does not parse is not skipped"""
         from mt_io.lemi import LEMICollection

@@ -338,7 +338,7 @@ class LEMICollection(Collection):
         # make pandas dataframe and set data types
         if len(entries) == 0:
             self.logger.warning("No entries found for LEMI collection")
-            return pd.DataFrame()
+            return pd.DataFrame(columns=self._columns)
 
         df = pd.DataFrame(entries)
         df.loc[:, "channel_id"] = 1
