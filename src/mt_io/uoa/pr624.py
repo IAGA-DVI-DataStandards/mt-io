@@ -27,6 +27,10 @@ Filter gains, physical to recorded:
     hz       nT    -> uV    142.857 * 0.4   (15k/10k divider to the logger)
     ex, ey   mV/km -> uV    L * 10          (dipole length, terminal box)
 
+Any other gain between a sensor and the logger is declared per channel
+with ``channel_gain``; its default is 10 for ex and ey (the terminal box)
+and 1 for the magnetic channels.
+
 Broadband systems use LEMI-120 coils with a normalized .rsp response, so
 the flat-band 400 mV/nT sensitivity is carried as a separate filter.
 
@@ -36,6 +40,8 @@ the flat-band 400 mV/nT sensitivity is carried as a separate filter.
 
 """
 
+import io
+import os
 import re
 from collections import Counter
 from datetime import datetime, timezone
@@ -100,6 +106,15 @@ NOMINAL_AZIMUTH = {"ex": 0.0, "ey": 90.0}
 
 # Electric field terminal box gain (hardware-fixed)
 E_TERMINAL_BOX_GAIN = 10.0  # x10 pre-amplifier
+
+# Gain between each sensor and the logger when the caller declares none
+DEFAULT_CHANNEL_GAIN = {
+    "hx": 1.0,
+    "hy": 1.0,
+    "hz": 1.0,
+    "ex": E_TERMINAL_BOX_GAIN,
+    "ey": E_TERMINAL_BOX_GAIN,
+}
 
 # Bartington Mag-03 fluxgate, +/-10 V over +/-70,000 nT
 BARTINGTON_NT_PER_V = 70000.0 / 10.0  # 7000 nT/V
@@ -247,6 +262,31 @@ def create_efield_gain_filter(gain: float = E_TERMINAL_BOX_GAIN) -> CoefficientF
     return efield_filter
 
 
+def create_channel_gain_filter(component: str, gain: float) -> CoefficientFilter:
+    """
+    Create a gain stage declared for one channel.
+
+    A gain ahead of the logger that the reader does not otherwise know
+    about, supplied by the caller through ``channel_gain``. It is the last
+    stage of the chain, so calibration divides the channel by it.
+
+    :param component: component name ('hx', 'hy', 'hz', 'ex' or 'ey')
+    :type component: str
+    :param gain: forward gain, sensor chain to logger
+    :type gain: float
+    :return: coefficient filter, microVolt to microVolt
+    :rtype: :class:`mt_metadata.timeseries.filters.CoefficientFilter`
+    """
+    gain_filter = CoefficientFilter()
+    # the gain is in the name: an MTH5 file keeps one filter per name
+    gain_filter.name = f"uoa_gain_{component}_x{gain:g}"
+    gain_filter.units_in = "microVolt"
+    gain_filter.units_out = "microVolt"
+    gain_filter.gain = gain
+    gain_filter.comments = f"x{gain:g} ahead of the logger, declared as channel_gain"
+    return gain_filter
+
+
 def create_lemi120_dc_gain_filter(component: str) -> CoefficientFilter:
     """
     Create the LEMI-120 flat-band sensitivity filter.
@@ -262,8 +302,10 @@ def create_lemi120_dc_gain_filter(component: str) -> CoefficientFilter:
     dc_filter.name = f"lemi120_dc_gain_{component}"
     dc_filter.units_in = "nanoTesla"
     dc_filter.units_out = "microVolt"
-    dc_filter.gain = LEMI120_UV_PER_NT  # 200,000 uV/nT (forward)
-    dc_filter.comments = "LEMI-120 flat-band sensitivity: 200 mV/nT"
+    dc_filter.gain = LEMI120_UV_PER_NT  # 400,000 uV/nT (forward)
+    dc_filter.comments = (
+        f"LEMI-120 flat-band sensitivity: {LEMI120_SENSITIVITY_MV_PER_NT:g} mV/nT"
+    )
     return dc_filter
 
 
@@ -407,6 +449,132 @@ def is_miniseed(fn: Union[str, Path]) -> bool:
     return len(head) >= 8 and head[:6].isdigit() and head[6:7] in MSEED_QUALITY
 
 
+class TraceOverlapError(ValueError):
+    """
+    A channel file whose traces overlap in time.
+
+    The one pattern of several traces in a PR6-24 channel file that is read
+    is the deployment test run (`_deployment_trace`): traces one after the
+    other, the last of them the record. Traces sharing instants are not
+    that, so the file is refused rather than read.
+    """
+
+
+class TraceGapError(ValueError):
+    """
+    A channel file whose pieces of one trace id leave a gap between them.
+
+    The samples of one id are read as one run of samples from the start of
+    the first piece, so pieces that do not follow one another cannot be
+    returned as they stand, and the file is refused rather than read.
+    """
+
+
+def _trace_span(trace) -> str:
+    """Describe one trace as "<id> <start>, <samples> samples to <last sample>"."""
+    stats = trace.stats
+    return f"{trace.id} {stats.starttime}, {stats.npts} samples to {stats.endtime}"
+
+
+def _deployment_trace(stream, fn: Union[str, Path]):
+    """
+    Pick the deployment's record out of the traces of one channel file.
+
+    At deployment a PR6-24 is sometimes run for a little while, stopped and
+    run again, so the first file of a deployment can hold that test run
+    (under the logger's previous station and location codes) before the
+    record: the record starts at the LAST trace, and the earlier traces are
+    the test run, left out.
+
+    The traces are taken in start order. One trace is returned as it is.
+    With more, the last is returned and one WARNING names the file and every
+    trace (id, start, samples, last sample). Each trace has to start at or
+    after the end of the one before it (its last sample plus one sample
+    interval, to within half a sample); a file whose traces overlap is not a
+    test run and is refused. Pieces of one trace id are joined before this
+    (`read_edl_miniseed` merges them), so it is a change of id that gives a
+    file more than one trace.
+
+    :param stream: the traces of the file
+    :type stream: :class:`obspy.core.stream.Stream`
+    :param fn: the file, named in the messages
+    :type fn: str or :class:`pathlib.Path`
+    :return: the deployment's trace
+    :rtype: :class:`obspy.core.trace.Trace`
+    :raises TraceOverlapError: if traces of the file overlap in time
+    :raises ValueError: if the file holds no trace
+    """
+    name = Path(fn).name
+    traces = sorted(
+        stream, key=lambda trace: (trace.stats.starttime, trace.stats.endtime)
+    )
+    if not traces:
+        raise ValueError(f"{name} holds no miniSEED trace")
+    if len(traces) == 1:
+        return traces[0]
+
+    spans = "; ".join(_trace_span(trace) for trace in traces)
+    for earlier, later in zip(traces, traces[1:]):
+        end = earlier.stats.endtime + earlier.stats.delta
+        if later.stats.starttime < end - 0.5 * earlier.stats.delta:
+            raise TraceOverlapError(
+                f"{name} holds {len(traces)} traces that overlap in time, not a "
+                f"deployment test run before the record: {spans}"
+            )
+    logger.warning(
+        f"{name} holds {len(traces)} traces: the last ({traces[-1].id}) is the "
+        f"deployment's record, the {len(traces) - 1} before it the deployment "
+        f"test run, left out: {spans}"
+    )
+    return traces[-1]
+
+
+def _check_pieces(stream, fn: Union[str, Path]) -> None:
+    """
+    Refuse a channel file whose pieces of the trace that is read do not join.
+
+    A miniSEED file can hold one trace id in several pieces. Taken in start
+    order, each piece has to start one sample interval after the last sample
+    of the one before it, to within half a sample. obspy's merge would
+    otherwise mask the samples two pieces share, or the samples missing
+    between them, and the masked values would be returned as data.
+
+    The id checked is the one that is read, that of the piece starting last
+    (`_deployment_trace`). Pieces of a deployment test run before it are
+    left out of the read and are not checked.
+
+    :param stream: the traces of the file, read with or without their data
+    :type stream: :class:`obspy.core.stream.Stream`
+    :param fn: the file, named in the messages
+    :type fn: str or :class:`pathlib.Path`
+    :raises TraceOverlapError: if pieces of one id overlap in time
+    :raises TraceGapError: if pieces of one id leave a gap
+    """
+    if len(stream) < 2:
+        return
+
+    def span(trace):
+        return (trace.stats.starttime, trace.stats.endtime)
+
+    trace_id = max(stream, key=span).id
+    traces = sorted((trace for trace in stream if trace.id == trace_id), key=span)
+    for earlier, later in zip(traces, traces[1:]):
+        end = earlier.stats.endtime + earlier.stats.delta
+        step = later.stats.starttime - end
+        if abs(step) <= 0.5 * earlier.stats.delta:
+            continue
+        spans = "; ".join(_trace_span(trace) for trace in traces)
+        if step < 0:
+            raise TraceOverlapError(
+                f"{Path(fn).name} holds pieces of {trace_id} that overlap in "
+                f"time: {spans}"
+            )
+        raise TraceGapError(
+            f"{Path(fn).name} holds pieces of {trace_id} with a gap between "
+            f"them: {spans}"
+        )
+
+
 def read_edl_miniseed(fn: Union[str, Path]):
     """
     Read one miniSEED channel file.
@@ -415,10 +583,17 @@ def read_edl_miniseed(fn: Union[str, Path]):
     the header also carries the start time, sample rate and sample count, so
     none of those need to be guessed from the file name.
 
+    A file holding the deployment test run before the record gives the
+    record alone, from its own start (`_deployment_trace`). A file whose
+    pieces of one trace id overlap or leave a gap is refused
+    (`_check_pieces`).
+
     :param fn: path to a miniSEED EDL file
     :type fn: str or :class:`pathlib.Path`
     :return: samples, start time and sample rate
     :rtype: tuple of (:class:`numpy.ndarray`, datetime, float)
+    :raises TraceOverlapError: if traces of the file overlap in time
+    :raises TraceGapError: if pieces of one trace id leave a gap
     """
     try:
         from obspy import read as obspy_read
@@ -429,8 +604,10 @@ def read_edl_miniseed(fn: Union[str, Path]):
 
     # the caller has already sniffed the magic, so skip the format cascade
     stream = obspy_read(Path(fn).as_posix(), format="MSEED")
+    # pieces of one trace id join; traces of different ids do not
+    _check_pieces(stream, fn)
     stream.merge(method=0)
-    trace = stream[0]
+    trace = _deployment_trace(stream, fn)
     start = trace.stats.starttime.datetime.replace(tzinfo=timezone.utc)
     return (
         trace.data.astype(float),
@@ -460,12 +637,102 @@ def parse_edl_station(path: Union[str, Path]) -> Optional[str]:
     return Path(path).stem[: match.start()].rstrip("_-") or None
 
 
+# The last miniSEED file counted, as one (key, answer) pair keyed by path,
+# size and modification time, so that count_samples and
+# count_samples_and_start called in turn on one file read its headers once;
+# replaced whole, never updated in place
+_LAST_COUNTED: list = [None]
+
+
+def _miniseed_samples(fn: Union[str, Path]):
+    """
+    Count a miniSEED file's samples from its record headers, as the reader keeps them.
+
+    A file of one trace id gives the samples of every piece of it, and None;
+    its pieces have to join, as for the read (`_check_pieces`).
+    A file of several ids gives the deployment's trace (`_deployment_trace`):
+    its samples and its start. The answer for the last file counted is kept,
+    so asking again for the same unchanged file does not read it again.
+
+    :param fn: path to a miniSEED EDL file
+    :type fn: str or :class:`pathlib.Path`
+    :return: samples, and the start of the deployment's trace or None
+    :rtype: tuple of (int, datetime or None)
+    """
+    from obspy import read as obspy_read
+
+    path = Path(fn)
+    stat = path.stat()
+    key = (str(path), stat.st_size, stat.st_mtime_ns)
+    last = _LAST_COUNTED[0]
+    if last is not None and last[0] == key:
+        return last[1]
+
+    stream = obspy_read(path.as_posix(), headonly=True)
+    _check_pieces(stream, fn)
+    # a header-only read cannot be merged, so pieces of one id stay apart
+    # here: the test run is a change of id
+    if len({trace.id for trace in stream}) > 1:
+        trace = _deployment_trace(stream, fn)
+        start = trace.stats.starttime.datetime.replace(tzinfo=timezone.utc)
+        value = (int(trace.stats.npts), start)
+    else:
+        value = (int(sum(trace.stats.npts for trace in stream)), None)
+    _LAST_COUNTED[0] = (key, value)
+    return value
+
+
+def edl_ascii_source(fn: Union[str, Path]):
+    """
+    Give what to parse of an ASCII EDL file, leaving out NUL padding at its end.
+
+    The logger can pad the last write of a file to a block boundary with NUL
+    bytes. When the file ends in NUL, the run of NUL bytes up to the end is
+    left out, with any line cut short before it, so that only complete lines
+    are parsed, as `count_samples` counts them, and a warning names the file.
+    A NUL followed by anything else is left in place, and the parse fails on
+    it as before. A file that does not end in NUL is given back as its path,
+    to be parsed as it always was.
+
+    :param fn: path to an ASCII EDL file
+    :type fn: str or :class:`pathlib.Path`
+    :return: the path, or the complete lines before the padding
+    :rtype: :class:`pathlib.Path` or :class:`io.BytesIO`
+    :raises ValueError: if nothing but padding and a part line is left
+    """
+    path = Path(fn)
+    with open(path, "rb") as data_file:
+        data_file.seek(0, os.SEEK_END)
+        if data_file.tell() == 0:
+            return path
+        data_file.seek(-1, os.SEEK_END)
+        if data_file.read(1) != b"\x00":
+            return path
+        data_file.seek(0)
+        raw = data_file.read()
+
+    kept = raw.rstrip(b"\x00")
+    kept = kept[: kept.rfind(b"\n") + 1]
+    if not kept:
+        raise ValueError(f"{path.name} holds bytes but no samples")
+    logger.warning(
+        f"{path.name} ends in NUL padding: {len(raw) - len(kept)} bytes left out, "
+        "with any line cut short before them"
+    )
+    return io.BytesIO(kept)
+
+
 def count_samples(fn: Union[str, Path]) -> int:
     """
     Count samples in an EDL file, whichever format it is in.
 
-    ASCII holds one value per line. miniSEED carries the count in its record
-    headers, which is read without unpacking the data.
+    ASCII holds one value per line, and NUL padding at the end holds no line,
+    so the count is the complete lines `edl_ascii_source` gives the reader.
+    miniSEED carries the count in its record
+    headers, which is read without unpacking the data. A miniSEED file holding
+    the deployment test run before the record counts the record alone
+    (`_deployment_trace`), the samples `read_edl_miniseed` returns; where they
+    start is given by `count_samples_and_start`.
 
     An empty file is allowed to report zero. Bytes with no samples in them is
     not a data file at all and raises, because returning zero there puts a run
@@ -476,12 +743,11 @@ def count_samples(fn: Union[str, Path]) -> int:
     :return: number of samples
     :rtype: int
     :raises ValueError: if the file holds bytes but no samples
+    :raises TraceOverlapError: if traces of a miniSEED file overlap in time
+    :raises TraceGapError: if pieces of one miniSEED trace id leave a gap
     """
     if is_miniseed(fn):
-        from obspy import read as obspy_read
-
-        stream = obspy_read(Path(fn).as_posix(), headonly=True)
-        return int(sum(trace.stats.npts for trace in stream))
+        return _miniseed_samples(fn)[0]
 
     total = 0
     with open(fn, "rb") as data_file:
@@ -495,6 +761,31 @@ def count_samples(fn: Union[str, Path]) -> int:
         raise ValueError(f"{Path(fn).name} holds bytes but no samples")
 
     return total
+
+
+def count_samples_and_start(fn: Union[str, Path]):
+    """
+    Count samples in an EDL file, with their start when it is not the file's.
+
+    The count is `count_samples`. The start is None unless the file is
+    miniSEED holding the deployment test run before the record
+    (`_deployment_trace`): then it is the start of the record's trace, later
+    than the stamp in the file name, and the samples counted run from there.
+    The headers are read once for both (`_miniseed_samples` keeps the last
+    file's answer), so a caller planning runs from the file names can count
+    and place such a file where the reader will at the cost of one read.
+
+    :param fn: path to an EDL data file
+    :type fn: str or :class:`pathlib.Path`
+    :return: samples, and the record's start or None
+    :rtype: tuple of (int, datetime or None)
+    :raises ValueError: if the file holds bytes but no samples
+    :raises TraceOverlapError: if traces of a miniSEED file overlap in time
+    """
+    samples = count_samples(fn)
+    if is_miniseed(fn):
+        return samples, _miniseed_samples(fn)[1]
+    return samples, None
 
 
 def snap_sample_rate(rate: float, tolerance: float = 0.02) -> Optional[float]:
@@ -569,6 +860,60 @@ def infer_sample_rate(
         return None
     logger.info(f"Inferred sample rate {rate} Hz from {votes} file pairs")
     return float(rate)
+
+
+def find_discontinuities(channel_files: dict, sample_rate: float) -> List[str]:
+    """
+    Say where a set of channel files does not join into one record.
+
+    Each channel's files are joined end to end and dated from the first
+    stamp, so every file has to start where the previous one ends, and every
+    channel has to start with the others. A file starts at the start given
+    with it, the miniSEED header's, or else at the stamp in its name. A
+    tolerance of two samples absorbs rounding in the stamps, as in
+    :class:`UoACollection`. Files without a start cannot be checked and are
+    left out. A file given with None for its samples could not be read: it
+    is a break of its own, and the files either side of it are checked
+    against each other.
+
+    :param channel_files: channel -> list of (path, samples read) or
+     (path, samples read, start or None) per file
+    :type channel_files: dict
+    :param sample_rate: sample rate of the files in Hz
+    :type sample_rate: float
+    :return: one message per break, empty when the files are contiguous
+    :rtype: list of str
+    """
+    tolerance = 2.0 / sample_rate
+    problems, starts = [], {}
+    for channel, files in channel_files.items():
+        stamped = []
+        for fn, n, *given in files:
+            if n is None:
+                problems.append(f"{channel}: {Path(fn).name} could not be read")
+                continue
+            start = (given[0] if given else None) or parse_edl_timestamp(fn)
+            if start is not None:
+                stamped.append((start, Path(fn), n))
+        stamped.sort(key=lambda item: item[0])
+        if not stamped:
+            continue
+        starts[channel] = stamped[0]
+        for (t0, f0, n0), (t1, f1, _) in zip(stamped, stamped[1:]):
+            step = (t1 - t0).total_seconds() - n0 / sample_rate
+            if abs(step) > tolerance:
+                what = f"{step:.1f} s missing" if step > 0 else f"{-step:.1f} s overlap"
+                problems.append(f"{channel}: {what} between {f0.name} and {f1.name}")
+
+    if starts:
+        first = min(t for t, _, _ in starts.values())
+        for channel, (t, fn, _) in starts.items():
+            if t != first:
+                problems.append(
+                    f"{channel}: starts at {fn.name}, "
+                    f"{(t - first).total_seconds():.1f} s after the other channels"
+                )
+    return problems
 
 
 def decimate_series(data: np.ndarray, factor: int, max_stage: int = 8) -> np.ndarray:
@@ -648,6 +993,10 @@ class UoADataReader:
         self.files: List[Path] = []
         # (start, sample_rate) per file, filled in for miniSEED
         self.segments: List[tuple] = []
+        # (path, samples, start) per file; start is the miniSEED header's,
+        # None for ASCII, which is dated from its name; samples is None for a
+        # file that could not be read
+        self.lengths: List[tuple] = []
         self.logger = logger
 
     def find_files(self) -> List[Path]:
@@ -728,7 +1077,9 @@ class UoADataReader:
             - ASCII text, one sample per line
             - Values in microVolt (uV)
             - No header
-            - a file that will not parse is skipped, with an error logged
+            - a file that will not parse is skipped, with an error logged,
+              and listed in ``lengths`` with None samples, so that
+              :class:`UoAReader` refuses the set
         """
         files = self.find_files()
         self.files = files
@@ -741,21 +1092,30 @@ class UoADataReader:
 
         all_data = []
         self.segments = []
+        self.lengths = []
         for file_path in files:
             try:
                 if is_miniseed(file_path):
                     data, start, rate = read_edl_miniseed(file_path)
                     self.segments.append((start, rate))
+                    self.lengths.append((file_path, len(data), start))
                 else:
-                    data = np.loadtxt(file_path, dtype=float, comments=None)
+                    data = np.loadtxt(
+                        edl_ascii_source(file_path), dtype=float, comments=None
+                    )
                     if data.ndim > 1:
                         data = data.flatten()
+                    self.lengths.append((file_path, len(data), None))
 
                 all_data.append(data)
                 self.logger.debug(f"Read {len(data)} samples from {file_path.name}")
 
+            except (TraceOverlapError, TraceGapError):
+                # not skipped: the files after it would be dated early
+                raise
             except Exception as e:
                 self.logger.error(f"Error reading {file_path}: {e}")
+                self.lengths.append((file_path, None, None))
                 continue
 
         if not all_data:
@@ -793,7 +1153,10 @@ class UoAReader:
 
     :param data_path: Path to data directory or file
     :type data_path: str or Path
-    :param sensor_type: 'bartington' or 'lemi120' (default: 'bartington')
+    :param sensor_type: 'bartington' or 'lemi120' (default: 'bartington').
+     A rate of 100 Hz or more read with the Bartington fluxgate chain is
+     warned about, as UoA recorded coils at 500 and 1000 Hz and fluxgates
+     at 10 Hz
     :type sensor_type: str, optional
     :param kwargs: Additional parameters (see below)
     :type kwargs: dict
@@ -809,6 +1172,11 @@ class UoAReader:
         * **ey_azimuth** (float) - as-laid Ey azimuth in degrees (default: 90)
         * **efield_gain** (float) - E terminal box gain, 1.0 if none was used
           (default: 10.0)
+        * **channel_gain** (dict) - gain between the sensor and the logger
+          per channel, e.g. ``{"ex": 100.0}``; keys hx..ey or BX..EY. Default
+          1.0 for hx, hy, hz and the terminal box gain for ex, ey. A value
+          for ex or ey replaces the terminal box stage; on a magnetic
+          channel it is added as the last stage.
         * **declination** (float) - magnetic declination in degrees (default: 0)
         * **geographic_name** (str) - site name from the deployment notes
         * **acquired_by** (str) - operator from the deployment notes
@@ -882,6 +1250,7 @@ class UoAReader:
 
         # from the deployment notes, nothing in the data files carries these
         self.efield_gain = kwargs.get("efield_gain", E_TERMINAL_BOX_GAIN)
+        self.channel_gain = self._resolve_channel_gain(kwargs.get("channel_gain"))
         self.declination = kwargs.get("declination", 0.0)
         self.geographic_name = kwargs.get("geographic_name", None)
         self.acquired_by = kwargs.get("acquired_by", None)
@@ -902,6 +1271,37 @@ class UoAReader:
         self.data = None
         self.n_samples = 0
         self.start_time: Optional[datetime] = None
+
+    def _resolve_channel_gain(self, declared: Optional[dict]) -> dict:
+        """
+        Merge the declared gains over the defaults.
+
+        :param declared: channel -> gain, keys hx..ey or BX..EY
+        :type declared: dict or None
+        :return: gain per channel hx, hy, hz, ex, ey
+        :rtype: dict
+        :raises ValueError: for an unknown channel, or a gain that is 0 or
+         not a finite number
+        """
+        names = {"bx": "hx", "by": "hy", "bz": "hz"}
+        gains = dict(DEFAULT_CHANNEL_GAIN, ex=self.efield_gain, ey=self.efield_gain)
+        for key, value in (declared or {}).items():
+            component = names.get(str(key).lower(), str(key).lower())
+            if component not in gains:
+                raise ValueError(
+                    f"channel_gain names {key!r}, not one of {', '.join(gains)}"
+                )
+            try:
+                gain = float(value)
+            except (TypeError, ValueError):
+                gain = np.nan
+            if gain == 0 or not np.isfinite(gain):
+                raise ValueError(
+                    f"channel_gain for {key!r} is {value!r}, not a finite non-zero "
+                    "number"
+                )
+            gains[component] = gain
+        return gains
 
     def _get_station_id(self) -> str:
         """
@@ -969,17 +1369,25 @@ class UoAReader:
         self.logger.info(
             f"Sensor type: {self.sensor_type}, Sample rate: {self.sample_rate} Hz"
         )
+        self.logger.info(
+            "Gain after the sensors: "
+            + ", ".join(f"{c} x{g:g}" for c, g in self.channel_gain.items())
+        )
 
         # Define MT channels
         channels = ["BX", "BY", "BZ", "EX", "EY"]
         channel_data = {}
         channel_files = {}
         channel_segments = {}
+        channel_lengths = {}
 
         # Read each channel
         for channel in channels:
             reader = UoADataReader(channel, self.data_path, self.station_prefix)
             data = reader.read()
+            # kept for the run check even when nothing could be read
+            if reader.lengths:
+                channel_lengths[channel] = reader.lengths
 
             if len(data) == 0:
                 self.logger.warning(f"No data found for channel {channel}")
@@ -1020,7 +1428,20 @@ class UoAReader:
                     "sample_rate could not be determined; pass sample_rate explicitly"
                 )
 
-        native_rate = None
+        # Files are joined end to end and dated from the first stamp, so a
+        # file missing, repeated or shorter than the gap to the next stamp
+        # would date every later sample of its channel wrongly
+        problems = find_discontinuities(channel_lengths, self.sample_rate)
+        if problems:
+            raise ValueError(
+                "EDL files do not make one contiguous run: "
+                + "; ".join(problems)
+                + ". Use UoACollection to split them into runs."
+            )
+
+        if any(channel in channel_data for channel in ("BX", "BY", "BZ")):
+            self._check_sensor_type()
+
         if self.decimate_to:
             ratio = self.sample_rate / float(self.decimate_to)
             if ratio < 1 or abs(ratio - round(ratio)) > 1e-9:
@@ -1034,7 +1455,6 @@ class UoAReader:
                     channel_data[channel] = decimate_series(
                         channel_data[channel], factor
                     )
-                native_rate = self.sample_rate
                 self.sample_rate = float(self.decimate_to)
                 self.n_samples = min(len(v) for v in channel_data.values())
                 self.logger.info(
@@ -1046,10 +1466,11 @@ class UoAReader:
         # the stamp in the file name.
         stamps = [start for segs in channel_segments.values() for start, _ in segs]
         if not stamps:
+            # the files read, not a file that failed to parse
             stamps = [
                 stamp
-                for files in channel_files.values()
-                for stamp in (parse_edl_timestamp(f) for f in files)
+                for lengths in channel_lengths.values()
+                for stamp in (parse_edl_timestamp(f) for f, n, *_ in lengths if n)
                 if stamp is not None
             ]
         self.start_time = min(stamps) if stamps else None
@@ -1059,34 +1480,6 @@ class UoAReader:
             )
         else:
             self.logger.info(f"Run starts {self.start_time.isoformat()}")
-
-        # Files are concatenated end to end, so warn if they do not join up.
-        # File length is a recorder setting, so compare total samples against
-        # the wall-clock span rather than assuming a fixed file duration.
-        # count_samples reads the file, so it is in the rate the file was
-        # written at, which is not self.sample_rate once decimation has run
-        file_rate = native_rate if native_rate else self.sample_rate
-        for channel, files in channel_files.items():
-            if channel not in channel_data or len(files) < 2:
-                continue
-            stamped = sorted(
-                ((parse_edl_timestamp(f), f) for f in files if parse_edl_timestamp(f)),
-                key=lambda pair: pair[0],
-            )
-            if len(stamped) < 2 or is_miniseed(stamped[-1][1]):
-                continue
-            # the run ends where the last file ends, not at its start stamp
-            span = (stamped[-1][0] - stamped[0][0]).total_seconds() + (
-                count_samples(stamped[-1][1]) / file_rate
-            )
-            recorded = len(channel_data[channel]) / self.sample_rate
-            missing = span - recorded
-            if missing > 1.0 / self.sample_rate:
-                self.logger.warning(
-                    f"{channel}: {missing:.1f} s missing between files; samples "
-                    "after a gap will be dated early. Use UoACollection to split "
-                    "the deployment into runs."
-                )
 
         station_meta = self._build_station_metadata()
         run_meta = self._build_run_metadata()
@@ -1154,6 +1547,23 @@ class UoAReader:
             run_metadata=run_meta,
         )
 
+    def _check_sensor_type(self) -> None:
+        """
+        Warn when the magnetic chain may not be the sensors recorded.
+
+        A LEMI-120 record read with the fluxgate chain comes out 2800 times
+        too large (400,000 against 142.857 uV/nT) and without the coil
+        response, with nothing else to show it.
+        """
+        if self.sensor_type == "bartington" and self.sample_rate >= 100:
+            self.logger.warning(
+                f"{self.sample_rate:g} Hz read with the Bartington fluxgate chain; "
+                "UoA recorded coils at 500 and 1000 Hz. A LEMI-120 record read this "
+                "way is 2800 times too large and has no coil response. Pass "
+                "sensor_type='lemi120' and the calibration_fn_b* files for "
+                "induction coils."
+            )
+
     def _create_magnetic_filters(self, component: str) -> Optional[ChannelResponse]:
         """
         Build the response chain for a magnetic channel.
@@ -1163,8 +1573,9 @@ class UoAReader:
 
         :param component: component name ('hx', 'hy' or 'hz')
         :type component: str
-        :return: channel response, or None if a .rsp file is missing
+        :return: channel response, or None if no .rsp file is given
         :rtype: :class:`mt_metadata.timeseries.filters.ChannelResponse` or None
+        :raises ValueError: if a .rsp file given cannot be read
         """
         filters = []
 
@@ -1203,11 +1614,18 @@ class UoAReader:
                     # the table already holds the sensitivity, it just stops at
                     # milliVolt while the logger records microVolt
                     filters.append(create_mv_to_uv_filter())
-            except Exception as e:
-                self.logger.error(f"Error reading calibration file {cal_fn}: {e}")
-                return None
+            except Exception as error:
+                # a channel without its response is worse than no channel
+                raise ValueError(
+                    f"Cannot read the {component} coil response {cal_fn}: {error}"
+                ) from error
         else:
             raise ValueError(f"Unknown sensor type: {self.sensor_type}")
+
+        if self.channel_gain[component] != 1.0:
+            filters.append(
+                create_channel_gain_filter(component, self.channel_gain[component])
+            )
 
         if filters:
             return ChannelResponse(filters_list=filters)
@@ -1239,7 +1657,12 @@ class UoAReader:
 
         azimuth = self.ex_azimuth if component == "ex" else self.ey_azimuth
         filters.append(create_dipole_length_filter(component, dipole_length, azimuth))
-        filters.append(create_efield_gain_filter(self.efield_gain))
+        gain = self.channel_gain[component]
+        if gain == self.efield_gain:
+            filters.append(create_efield_gain_filter(self.efield_gain))
+        else:
+            # declared for this channel, in place of the terminal box
+            filters.append(create_channel_gain_filter(component, gain))
 
         return ChannelResponse(filters_list=filters)
 

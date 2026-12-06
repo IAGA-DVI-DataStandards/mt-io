@@ -25,7 +25,14 @@ import numpy as np
 import pandas as pd
 from loguru import logger
 from mt_metadata.common import MTime
-from mt_metadata.timeseries import AppliedFilter, Electric, Magnetic, Run, Station
+from mt_metadata.timeseries import (
+    AppliedFilter,
+    Auxiliary,
+    Electric,
+    Magnetic,
+    Run,
+    Station,
+)
 from mt_metadata.timeseries.filters import (
     ChannelResponse,
     CoefficientFilter,
@@ -35,6 +42,15 @@ from mt_timeseries import ChannelTS, RunTS
 
 # File extensions (central dispatcher lower-cases extension)
 B423_EXTS = {"b423"}
+
+
+class B423HeaderError(ValueError):
+    """
+    A B423 file with no readable header.
+
+    The first 1024 bytes hold no ``%LEMI`` header: all zero, as a card that
+    fails mid-record leaves them, or too short, as in a 0 byte file.
+    """
 
 
 class Read_Lemi_Header:
@@ -62,7 +78,8 @@ class Read_Lemi_Header:
     **Lines 9-11: Geographic Location**
         - Line 9: ``%Lat 2944.90064,S`` (latitude in DDMM.MMMMM format, N/S)
         - Line 10: ``%Lon 13900.11658,E`` (longitude in DDDMM.MMMMM format, E/W)
-        - Line 11: ``%Alt 119.9,m 12 2`` (altitude in meters)
+        - Line 11: ``%Alt 119.9,m 12 2`` (altitude in meters); from 1000 m
+          up there is no space after the tag, ``%Alt1060.0,m 12 1``
 
     **Line 12: (blank)**
 
@@ -152,10 +169,17 @@ class Read_Lemi_Header:
         self.longitude = (int(lon[:3]) + float(lon[3:]) / 60) * (
             -1 if lon_dir.strip() == "W" else 1
         )
-        self.elevation = float(header[11].split(",")[0].split()[-1])
+        # firmware 2.1 writes the altitude in a fixed width field, so a four
+        # digit value runs into the tag: "%Alt1060.0,m 12 1"
+        self.elevation = float(header[11].split(",")[0].replace("%Alt", "").strip())
 
     def read(self) -> Dict:
         header = self._read_header()
+        if len(header) < 12 or not header[0].startswith("%LEMI"):
+            raise B423HeaderError(
+                f"{self.binary_file}: B423 header unreadable (blank or truncated: "
+                f"{len(header)} line(s) in the first 1024 bytes)"
+            )
         self._extract_instrument_number(header)
         self._extract_firmware_version(header)
         self._extract_deployment_time(header)
@@ -201,7 +225,11 @@ class Read_Lemi_Data:
     ---------------
     - **Timestamp**: Constructed from time + tick (millisecond resolution)
     - **Magnetic/Electric**: RAW counts returned as-is (int32)
-    - **Unused fields**: sync, stage, CRC are read but discarded
+    - **GPS status**: sync and stage, the only in-band record of GPS lock,
+      are returned with ``read_dataframe(gps=True)``
+    - **Unused fields**: CRC is read but discarded
+    - **Partial record**: a file that ends part way through a record gives
+      its whole records, with a warning naming the bytes left over
 
     Returns
     -------
@@ -229,29 +257,93 @@ class Read_Lemi_Data:
         self.binary_file = str(binary_file)
         self.coefficients = coefficients
 
-    def read_dataframe(self) -> pd.DataFrame:
+    def _warn_no_rate(self, seconds: np.ndarray) -> None:
+        """
+        Say why a file has no sample rate.
+
+        The rate is the tick counter's maximum plus one, so a tick that never
+        leaves 0 gives none. The LEMI-423 has no 1 Hz mode, so this is a
+        faulty file; the records per second are reported to show what it holds.
+        """
+        _, per_second = np.unique(seconds, return_counts=True)
+        logger.warning(
+            f"{Path(self.binary_file).name}: tick counter is 0 in all "
+            f"{seconds.size} records ({np.median(per_second):g} records per "
+            "second), so no sample rate can be detected; not a LEMI-423 rate, "
+            "check the instrument"
+        )
+
+    def _whole_records(self) -> Tuple[int, int]:
+        """
+        Count the whole records after the header, and the bytes left over.
+
+        A file that was cut short (a card that filled or failed, a copy that
+        stopped) ends part way through a 30 byte record. Only the whole
+        records are read; the bytes left over are reported, as the samples
+        that should have followed them are not in the file.
+        """
+        size = max(0, Path(self.binary_file).stat().st_size - 1024)
+        n_records, extra = divmod(size, self.binary_format.itemsize)
+        if extra:
+            logger.warning(
+                f"{Path(self.binary_file).name}: ends part way through a record, "
+                f"{n_records} whole records read and {extra} bytes left over"
+            )
+        return n_records, extra
+
+    @staticmethod
+    def _time_index(seconds: np.ndarray, ticks: np.ndarray) -> pd.DatetimeIndex:
+        """
+        Time plus tick as a UTC index.
+
+        Gives the values and resolution of ``pd.to_datetime(seconds, unit="s",
+        utc=True) + pd.to_timedelta(ticks, unit="ms")``, which pandas works
+        out on the first record, but builds them as integer milliseconds.
+        """
+        probe = pd.to_datetime(seconds[:1], unit="s", utc=True) + pd.to_timedelta(
+            ticks[:1], unit="ms"
+        )
+        ms = seconds.astype(np.int64)
+        ms *= 1000
+        ms += ticks
+        values = ms.view("datetime64[ms]")
+        if probe.unit != "ms":
+            values = values.astype(f"datetime64[{probe.unit}]")
+        return pd.DatetimeIndex(values, name="time").tz_localize(probe.tz)
+
+    def read_dataframe(self, gps: bool = False) -> pd.DataFrame:
+        """
+        Read the records as a time indexed frame of raw counts.
+
+        :param gps: also return the sync (int8, deviation from PPS) and
+         stage (uint8, PLL accuracy) columns, defaults to False
+        :type gps: bool
+        """
+        columns = ["Bx", "By", "Bz", "Ex", "Ey"] + (["sync", "stage"] if gps else [])
+        n_records, _ = self._whole_records()
         with open(self.binary_file, "rb") as f:
             f.read(1024)  # skip header
-            arr = np.fromfile(f, dtype=self.binary_format)
+            arr = np.fromfile(f, dtype=self.binary_format, count=n_records)
         if arr.size == 0:
-            return pd.DataFrame(columns=["Bx", "By", "Bz", "Ex", "Ey"]).set_index(
+            return pd.DataFrame(columns=columns).set_index(
                 pd.DatetimeIndex([], tz="UTC", name="time")
             )
 
-        df = pd.DataFrame(arr)
-
         # Determine sample rate from tick counter range
         # Tick resets to 0 when timestamp increments, so max(tick) + 1 = sample rate
-        tick_max = df["tick"].max()
+        tick_max = arr["tick"].max()
         self.sample_rate = float(tick_max + 1) if tick_max > 0 else None
+        if self.sample_rate is None:
+            self._warn_no_rate(arr["time"])
 
-        df["time"] = pd.to_datetime(df["time"], unit="s", utc=True) + pd.to_timedelta(
-            df["tick"], unit="ms"
+        # Return RAW counts (no calibration applied), in time order
+        df = pd.DataFrame(
+            {name: arr[name] for name in columns},
+            index=self._time_index(arr["time"], arr["tick"]),
         )
-        df.set_index("time", inplace=True)
-
-        # Return RAW counts (no calibration applied)
-        return df[["Bx", "By", "Bz", "Ex", "Ey"]].sort_index()
+        if not df.index.is_monotonic_increasing:
+            df = df.sort_index()
+        return df
 
     def read_summary(self) -> dict:
         """
@@ -263,8 +355,7 @@ class Read_Lemi_Data:
         stamp anywhere in the file.
         """
         record = self.binary_format
-        size = Path(self.binary_file).stat().st_size
-        n_samples = max(0, (size - 1024) // record.itemsize)
+        n_samples, _ = self._whole_records()
         if n_samples == 0:
             return {"n_samples": 0, "start": None, "end": None, "sample_rate": None}
 
@@ -278,6 +369,8 @@ class Read_Lemi_Data:
             return pd.to_datetime(int(ms), unit="ms", utc=True)
 
         tick_max = int(ticks.max())
+        if tick_max == 0:
+            self._warn_no_rate(np.asarray(arr["time"]))
         return {
             "n_samples": n_samples,
             "start": stamp(stamps.min()),
@@ -290,12 +383,18 @@ def read_lemi_coil_response(calibration_fn, coil_number=None):
     """
     Read LEMI-120 coil calibration from .rsp file.
 
+    The .rsp amplitudes are normalized, about 1 in the pass band, so the
+    table is the shape of the response, nanoTesla to nanoTesla. It sits
+    ahead of the linear calibration, which takes the channel from nanoTesla
+    to counts. A table in mV/nT, which is not normalized, is refused.
+
     :param calibration_fn: Path to .rsp calibration file
     :type calibration_fn: str or Path
     :param coil_number: Optional coil serial number
     :type coil_number: str, optional
     :return: Frequency response table filter
     :rtype: FrequencyResponseTableFilter
+    :raises ValueError: if the table is not normalized
 
     **File Format**: ASCII with 2 header lines, then columns: freq (Hz), amp, phase (deg)
     """
@@ -304,13 +403,23 @@ def read_lemi_coil_response(calibration_fn, coil_number=None):
     # Read the file (skip first 2 header lines)
     cal_data = np.loadtxt(calibration_fn, skiprows=2)
 
+    # A normalized table is about 1 in the pass band and a table in mV/nT is
+    # hundreds; tell them apart as read_uoa_coil_response does
+    max_amplitude = np.max(cal_data[:, 1])
+    if max_amplitude >= 10.0:
+        raise ValueError(
+            f"{calibration_fn} is not a normalized LEMI-120 table (largest "
+            f"amplitude {max_amplitude:g}); the LEMI-423 reader takes the "
+            "normalized .rsp table, nanoTesla to nanoTesla"
+        )
+
     # Create frequency response filter
     fap = FrequencyResponseTableFilter()
     fap.frequencies = cal_data[:, 0]  # Hz
     fap.amplitudes = cal_data[:, 1]  # Normalized
     fap.phases = np.deg2rad(cal_data[:, 2])  # Convert degrees to radians
-    fap.units_in = "nanotesla"
-    fap.units_out = "millivolts"
+    fap.units_in = "nanoTesla"
+    fap.units_out = "nanoTesla"
     fap.name = (
         f"lemi_120_{coil_number}_response" if coil_number else "lemi_120_response"
     )
@@ -399,10 +508,15 @@ class LEMI423Reader:
         * **dipole_length_ex** (float) - Ex dipole length in meters (default: 0)
         * **dipole_length_ey** (float) - Ey dipole length in meters (default: 0)
         * **station_id** (str) - Station identifier (optional)
+        * **gps_status** (bool) - add the per-record GPS columns as
+          auxiliary channels gps_sync and gps_stage (default: False)
+        * **fill_gaps** (bool) - leave a gap between files as NaN at the
+          sample rate instead of raising (default: False)
 
-    **Filter Chain**:
-        - All channels: linear calibration (counts -> nT or V)
-        - Magnetic (optional): LEMI-120 coil response (nT -> mV)
+    **Filter Chain** (physical to recorded):
+        - Magnetic (optional): LEMI-120 coil response (nT -> nT, normalized)
+        - Electric (optional): dipole length (mV/km -> uV)
+        - All channels: linear calibration (nT or uV -> counts)
     """
 
     def __init__(self, files: List[Union[str, Path]], **kwargs):
@@ -413,6 +527,8 @@ class LEMI423Reader:
         self.dipole_length_ey = kwargs.get("dipole_length_ey", 0)
         self.station_id = kwargs.get("station_id", None)
         self.calibration_fn = kwargs.get("calibration_fn", None)
+        self.gps_status = kwargs.get("gps_status", False)
+        self.fill_gaps = kwargs.get("fill_gaps", False)
         self.data = None
         self.header = None
 
@@ -553,6 +669,9 @@ class LEMI423Reader:
                 r.add_channel(Magnetic(component=ch_h))
             for ch_e in ["ex", "ey"]:
                 r.add_channel(Electric(component=ch_e))
+            if self.gps_status:
+                for ch_a in ["gps_sync", "gps_stage"]:
+                    r.add_channel(Auxiliary(component=ch_a))
 
         return r
 
@@ -634,17 +753,80 @@ class LEMI423Reader:
         """Read a single B423 file"""
         hdr = Read_Lemi_Header(path).read()
         data_reader = Read_Lemi_Data(path, hdr["coefficients"])
-        df = data_reader.read_dataframe()
+        df = data_reader.read_dataframe(gps=self.gps_status)
         # Add sample_rate to header if detected from tick counter
         if hasattr(data_reader, "sample_rate") and data_reader.sample_rate:
             hdr["sample_rate"] = data_reader.sample_rate
         return df, hdr
 
+    def _gaps(
+        self, parts: List[pd.DataFrame], longer_than: pd.Timedelta
+    ) -> List[Tuple[Path, Path, pd.Timestamp, pd.Timedelta]]:
+        """
+        Find where a file starts more than `longer_than` after the end of the
+        files before it.
+
+        Each gap is given as the file it follows, the file after it, the
+        last stamp before it and its length. A file whose records lie inside
+        another's does not move the end. Gaps inside a file are not looked
+        for.
+        """
+        spans = sorted(
+            (part.index[0], part.index[-1], path)
+            for part, path in zip(parts, self.files)
+            if len(part)
+        )
+        gaps = []
+        covered_to, before = spans[0][1], spans[0][2]
+        for first, last, path in spans[1:]:
+            gap = first - covered_to
+            if gap > longer_than:
+                gaps.append((before, path, covered_to, gap))
+            if last > covered_to:
+                covered_to, before = last, path
+        return gaps
+
+    def _fill_gaps(self, parts: List[pd.DataFrame], full: pd.DataFrame) -> pd.DataFrame:
+        """
+        Leave a gap of NaN where a file starts after the end of the one before.
+
+        Each channel is stamped from its first sample and the sample rate, so
+        without the gap the samples after it would be stamped early by its
+        length. The gap is filled with NaN at the sample rate, which makes
+        the channels float64, and a warning names the two files and the gap.
+        """
+        step = pd.Timedelta(seconds=1.0 / self.sample_rate)
+        fills = []
+        for before, path, covered_to, gap in self._gaps(parts, 1.5 * step):
+            n_missing = int(round(gap / step)) - 1
+            self.logger.warning(
+                f"{before.name} to {path.name}: {gap.total_seconds():.3f} s gap "
+                f"between the files, {n_missing} samples left as NaN so the "
+                "later samples keep their time stamps"
+            )
+            index = covered_to + step * np.arange(1, n_missing + 1)
+            fills.append(
+                pd.DataFrame(
+                    np.nan,
+                    index=pd.DatetimeIndex(index, name=full.index.name),
+                    columns=full.columns,
+                )
+            )
+        if not fills:
+            return full
+        return pd.concat([full] + fills).sort_index()
+
     def read(self) -> RunTS:
         """
         Read LEMI-423 file(s) and return a RunTS with channels hx, hy, hz, ex, ey.
 
-        Concatenates multiple files by timestamp, removes duplicates, and preserves gaps.
+        Concatenates multiple files by timestamp and removes duplicates. A
+        file that starts later than the next sample after the end of the
+        files before it raises a ValueError naming both files, since the
+        samples after the gap would be stamped early; LEMICollection starts
+        a new run at such a gap. With fill_gaps=True the gap is left as NaN
+        at the sample rate instead, with a warning, and the channels are
+        then float64.
 
         :return: RunTS object containing ChannelTS for each component
         :rtype: :class:`mth5.timeseries.RunTS`
@@ -668,10 +850,14 @@ class LEMI423Reader:
         # Store first header as the primary metadata source
         self.header = headers[0]
 
-        # Concatenate on time index
-        full = pd.concat(parts).sort_index()
-        # Drop exact duplicates
-        full = full[~full.index.duplicated(keep="first")]
+        # Concatenate on time index. Files in order with no overlap need
+        # neither the sort nor the duplicate search.
+        full = parts[0] if len(parts) == 1 else pd.concat(parts)
+        stamps = full.index.asi8
+        if not (np.diff(stamps) > 0).all():
+            full = full.sort_index()
+            # Drop exact duplicates
+            full = full[~full.index.duplicated(keep="first")]
 
         # Store the full dataframe
         self.data = full
@@ -683,8 +869,32 @@ class LEMI423Reader:
         elif len(full.index) > 1:
             dt = full.index.to_series().diff().dropna().dt.total_seconds().median()
             self.sample_rate = (1.0 / dt) if dt and dt > 0 else None
+            self.logger.warning(
+                f"{self.files[0].name}: sample rate {self.sample_rate} Hz taken "
+                "from the time stamps, the tick counter gave none"
+            )
         else:
             self.sample_rate = None
+
+        if len(parts) > 1 and self.sample_rate:
+            if self.fill_gaps:
+                full = self._fill_gaps(parts, full)
+                self.data = full
+            else:
+                step = pd.Timedelta(seconds=1.0 / self.sample_rate)
+                gaps = self._gaps(parts, step)
+                if gaps:
+                    raise ValueError(
+                        "B423 files do not make one contiguous run: "
+                        + "; ".join(
+                            f"{before.name} to {path.name}: "
+                            f"{gap.total_seconds():.3f} s gap"
+                            for before, path, _, gap in gaps
+                        )
+                        + ". LEMICollection starts a new run at such a gap, so "
+                        "read its runs one at a time, or pass fill_gaps=True to "
+                        "leave each gap as NaN."
+                    )
 
         self.logger.info(
             f"Read {len(parts)} file(s), {self.n_samples} samples at {self.sample_rate} Hz"
@@ -714,10 +924,23 @@ class LEMI423Reader:
             series = full[src].to_numpy()
             ch_metadata = self._get_channel_metadata(code, ch_num)
 
-            # **NEW**: Create calibration filter chain (following MTH5 standard)
-            # All channels get linear calibration filter (counts -> physical units)
-            # Magnetic channels optionally get LEMI-120 coil response if calibration_fn provided
+            # Filter chain, ordered physical to recorded: the LEMI-120 coil
+            # response (magnetic, when calibration_fn is given) or the dipole
+            # (electric), then the linear calibration to counts
             filters_list = []
+
+            if code in ["hx", "hy", "hz"] and self.calibration_fn is not None:
+                # Get instrument number for coil ID
+                coil_id = None
+                if self.header:
+                    instrument_num = self.header.get("instrument_number", "")
+                    coil_id = str(instrument_num) if instrument_num else None
+
+                # Read LEMI-120 coil response filter from .rsp file
+                coil_filter = read_lemi_coil_response(
+                    self.calibration_fn, coil_number=coil_id
+                )
+                filters_list.append(coil_filter)
 
             # Get calibration coefficients from header
             if self.header:
@@ -760,20 +983,6 @@ class LEMI423Reader:
                         create_lemi423_linear_calibration_filter(code, k_val, a_val)
                     )
 
-            # Add LEMI-120 coil response for magnetic channels (if provided)
-            if code in ["hx", "hy", "hz"] and self.calibration_fn is not None:
-                # Get instrument number for coil ID
-                coil_id = None
-                if self.header:
-                    instrument_num = self.header.get("instrument_number", "")
-                    coil_id = str(instrument_num) if instrument_num else None
-
-                # Read LEMI-120 coil response filter from .rsp file
-                coil_filter = read_lemi_coil_response(
-                    self.calibration_fn, coil_number=coil_id
-                )
-                filters_list.append(coil_filter)
-
             # Create ChannelResponse with all filters
             channel_response = None
             if filters_list:
@@ -798,6 +1007,33 @@ class LEMI423Reader:
 
             ch_objs.append(ch)
 
+        # the GPS status as recorded, no response. Built without the run and
+        # station metadata, as the LEMI-424 reader builds its channels: given
+        # them, mt_timeseries carries its placeholder auxiliary channel into
+        # the run and station channel lists
+        gps_columns = {"sync": ("gps_sync", 6), "stage": ("gps_stage", 7)}
+        for src, (code, ch_num) in gps_columns.items():
+            if not self.gps_status or src not in full.columns:
+                continue
+            aux = Auxiliary(component=code)
+            aux.units = "counts"
+            aux.channel_number = ch_num
+            aux.sample_rate = self.sample_rate
+            aux.time_period.start = self.start.isoformat()
+            aux.time_period.end = self.end.isoformat()
+            aux.comments = (
+                "LEMI-423 record field sync, deviation from PPS"
+                if src == "sync"
+                else "LEMI-423 record field stage, PLL accuracy"
+            )
+            ch_objs.append(
+                ChannelTS(
+                    channel_type="auxiliary",
+                    data=full[src].to_numpy(),
+                    channel_metadata=aux,
+                )
+            )
+
         return RunTS(
             array_list=ch_objs,
             station_metadata=station_meta,  # Reuse cached object
@@ -821,8 +1057,8 @@ class LEMI120CoilResponse:
         fap.frequencies = self._calibration_data[:, 0]
         fap.amplitudes = self._calibration_data[:, 1]
         fap.phases = self._calibration_data[:, 2]
-        fap.units_in = "nanotesla"
-        fap.units_out = "mV"
+        fap.units_in = "nanoTesla"
+        fap.units_out = "nanoTesla"
         fap.type = "frequency response table"
         fap.name = (
             f"lemi_120_{coil_number}_response" if coil_number else "lemi_120_response"
@@ -846,8 +1082,13 @@ def read_lemi423(fn: Union[str, Path, List[Union[str, Path]]], **kwargs) -> RunT
         * **dipole_length_ex** (float) - Ex dipole length in meters (default: 0)
         * **dipole_length_ey** (float) - Ey dipole length in meters (default: 0)
         * **station_id** (str) - Station identifier (optional)
+        * **gps_status** (bool) - add the per-record GPS columns as
+          auxiliary channels gps_sync and gps_stage (default: False)
+        * **fill_gaps** (bool) - leave a gap between files as NaN at the
+          sample rate instead of raising (default: False)
 
-    :return: RunTS with channels hx, hy, hz, ex, ey (RAW counts)
+    :return: RunTS with channels hx, hy, hz, ex, ey (RAW counts), and
+     gps_sync and gps_stage with gps_status=True
     :rtype: RunTS
 
     :Example:
@@ -884,7 +1125,10 @@ def read_lemi423(fn: Union[str, Path, List[Union[str, Path]]], **kwargs) -> RunT
     .. note::
         - LEMI-423 is a broadband MT instrument (data_type: "BBMT")
         - Files are concatenated by timestamp with duplicates removed
-        - Gaps in data are preserved (not interpolated)
+        - A file that starts later than the next sample after the files
+          before it raises a ValueError naming both files; LEMICollection
+          starts a new run there. fill_gaps=True leaves the gap as NaN at
+          the sample rate instead
         - Linear calibration coefficients from file header are always applied
         - Coil response calibration requires explicit calibration_fn parameter
         - Electric field units are Volts (convert to V/m using dipole length)
