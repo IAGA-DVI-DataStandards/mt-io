@@ -28,9 +28,14 @@ if TYPE_CHECKING:
 # =============================================================================
 # Dictionary for reader types
 # =============================================================================
+# The receiver writes its burst streams (24 kHz in every sparse mode,
+# 2400 Hz in the Longterm mode, 96 kHz) as segmented files and its low
+# rate streams as continuous ones
 READERS: dict[str, type] = {
     "bin": NativeReader,
+    "td_96k": DecimatedSegmentedReader,
     "td_24k": DecimatedSegmentedReader,
+    "td_2400": DecimatedSegmentedReader,
     "td_150": DecimatedContinuousReader,
     "td_30": DecimatedContinuousReader,
     "TS3": MTUTSN,
@@ -84,7 +89,7 @@ def open_phoenix(
     reader : DecimatedContinuousReader | DecimatedSegmentedReader | NativeReader
         The appropriate Phoenix reader container based on file extension:
         - .bin files: NativeReader
-        - .td_24k files: DecimatedSegmentedReader
+        - .td_96k/.td_24k/.td_2400 files: DecimatedSegmentedReader
         - .td_150/.td_30 files: DecimatedContinuousReader
 
     Raises
@@ -99,12 +104,21 @@ def open_phoenix(
     return READERS[extension](file_name, **kwargs)
 
 
-def read_phoenix(file_name: str | Path, **kwargs: Any) -> ChannelTS | RunTS | MTUTable:
+def read_phoenix(
+    file_name: str | Path, **kwargs: Any
+) -> ChannelTS | list[ChannelTS] | RunTS | MTUTable:
     """
     Read a Phoenix Geophysics data file into a ChannelTS or RunTS object
     depending on the file type.  Newer files that end in .td_XX or .bin will be
-    read into ChannelTS objects.  Older MTU files that end in .TS3, .TS4, .TS5,
-    .TSL, or .TSH will be read into RunTS objects.
+    read into ChannelTS objects; a segmented file (.td_24k, .td_2400,
+    .td_96k) gives a list of them, one per burst.  Older MTU files that end in
+    .TS3, .TS4, .TS5, .TSL, or .TSH will be read into RunTS objects.
+
+    The MTU-5C and MTU-8A record bursts over a continuous low rate stream in
+    their sparse sampling modes: 24 kHz bursts over 150 Hz (High and Low)
+    and 24 kHz and 2400 Hz bursts over 30 Hz (Longterm). The length and
+    spacing of the bursts are taken from each burst's sub-header, not from
+    the mode.
 
     Parameters
     ----------
@@ -126,6 +140,10 @@ def read_phoenix(file_name: str | Path, **kwargs: Any) -> ChannelTS | RunTS | MT
     channel_ts : ChannelTS
         Time series data object containing the Phoenix file data
         with calibration applied if calibration files were provided.
+
+    channel_ts_list : list[ChannelTS]
+        For a segmented file, one ChannelTS per burst in file order, each
+        starting at its own GPS stamp.
 
     run_ts : RunTS
         Time series data object containing the MTU data from the Phoenix MTU

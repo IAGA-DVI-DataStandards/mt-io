@@ -303,17 +303,17 @@ def mock_native_reader():
                 "type": "magnetic",
                 "units": "Volt",
                 "filters": [
-                    Mock(name="mtu-5c_rmt03_10128_h2_10000hz_lowpass"),
-                    Mock(name="v_to_mv"),
                     Mock(name="coil_0_response"),
+                    Mock(name="mv_to_v"),
+                    Mock(name="mtu-5c_rmt03_10128_h2_10000hz_lowpass"),
                 ],
             }
             # Set filter names
             if attr_name == "filters":
                 filters = expected_values["filters"]
-                filters[0].name = "mtu-5c_rmt03_10128_h2_10000hz_lowpass"
-                filters[1].name = "v_to_mv"
-                filters[2].name = "coil_0_response"
+                filters[0].name = "coil_0_response"
+                filters[1].name = "mv_to_v"
+                filters[2].name = "mtu-5c_rmt03_10128_h2_10000hz_lowpass"
                 return filters
             return expected_values.get(attr_name)
 

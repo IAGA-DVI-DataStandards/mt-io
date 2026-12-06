@@ -311,6 +311,31 @@ class PhoenixReceiverMetadata:
             raise ValueError(f"Could not find {index} in channel map.")
         raise AttributeError("No metadata object loaded")
 
+    def _note_polarity(self, c: Electric | Magnetic, ch: SimpleNamespace) -> None:
+        """
+        Record EMpower's polInv flag of a channel in its comments.
+
+        EMpower can mark a channel as inverted (polInv in
+        empower_recmeta.json). The flag is kept in the channel comments and
+        the samples are left as recorded: on a survey where it was checked
+        against the recorded field, the flag did not predict which channels
+        were reversed.
+
+        Parameters
+        ----------
+        c : Electric or Magnetic
+            Channel metadata to note the flag in.
+        ch : SimpleNamespace
+            The channel's entry in chconfig.
+        """
+        if getattr(ch, "polInv", False):
+            c.comments.value = (
+                "polInv is true in the receiver metadata: EMpower marks this "
+                "channel as inverted. The samples are as recorded, with no "
+                "change of sign."
+            )
+            self.logger.info(f"polInv is true for {ch.tag}; samples left as recorded")
+
     def _to_electric_metadata(self, tag: str) -> Electric:
         """
         Convert Phoenix configuration to Electric channel metadata.
@@ -352,23 +377,28 @@ class PhoenixReceiverMetadata:
                         f"channel '{ch.tag}'."
                     )
             c.channel_number = self.get_ch_index(tag)
+            self._note_polarity(c, ch)
             c.dipole_length = ch.length1 + ch.length2
+            # the dipole stage is named for the whole length, so that two
+            # dipoles of different length never share a filter name
+            length = str(float(c.dipole_length)).removesuffix(".0")
             c.units = "V"
             c.time_period.start = self.obj.start
             c.time_period.end = self.obj.stop
+            # stages from the field to the recorded volts
             c.filters = [
                 AppliedFilter(  # type: ignore[call-arg]
-                    name=f"{self.lp_filter_base_name}_{ch.tag}_{int(ch.lp)}hz_lowpass",
+                    name=f"dipole_{length}m",
                     applied=True,
                     stage=1,
                 ),
                 AppliedFilter(  # type: ignore[call-arg]
-                    name="v_to_mv",
+                    name="mv_to_v",
                     applied=True,
                     stage=2,
                 ),
                 AppliedFilter(  # type: ignore[call-arg]
-                    name=f"dipole_{int(c.dipole_length)}m",
+                    name=f"{self.lp_filter_base_name}_{ch.tag}_{int(ch.lp)}hz_lowpass",
                     applied=True,
                     stage=3,
                 ),
@@ -402,6 +432,7 @@ class PhoenixReceiverMetadata:
             ch = self.obj.chconfig.chans[self.get_ch_index(tag)]
 
             c.channel_number = self.get_ch_index(tag)
+            self._note_polarity(c, ch)
             c.units = "V"
             c.time_period.start = self.obj.start
             c.time_period.end = self.obj.stop
@@ -423,31 +454,34 @@ class PhoenixReceiverMetadata:
                         f"channel '{ch.tag}'."
                     )
 
-            # low pass filter of the receiver
-            c.filters = [
-                AppliedFilter(  # type: ignore[call-arg]
-                    name=f"{self.lp_filter_base_name}_{ch.tag}_{int(ch.lp)}hz_lowpass",
-                    applied=True,
-                    stage=1,
-                ),
-                AppliedFilter(  # type: ignore[call-arg]
-                    name="v_to_mv",
-                    applied=True,
-                    stage=2,
-                ),
-            ]
-            # Add coil response filter using the raw serial value
+            # stages from the field to the recorded volts: the coil
+            # response, then millivolts to volts, then the receiver low pass
+            c.filters = []
+            # the coil response, named for the coil serial as
+            # PhoenixCalibration names the table of its scal.json
             if hasattr(ch, "serial") and ch.serial is not None:
                 c.filters.append(
                     AppliedFilter(
-                        name=f"{self.lp_filter_base_name}_{ch.serial}",
+                        name=f"coil_{ch.serial}_response",
                         applied=True,
-                        stage=3,
+                        stage=1,
                         comments=Comment(
                             author="", time_stamp="1980-01-01T00:00:00+00:00", value=""
                         ),
                     )
                 )
+            c.filters += [
+                AppliedFilter(  # type: ignore[call-arg]
+                    name="mv_to_v",
+                    applied=True,
+                    stage=len(c.filters) + 1,
+                ),
+                AppliedFilter(  # type: ignore[call-arg]
+                    name=f"{self.lp_filter_base_name}_{ch.tag}_{int(ch.lp)}hz_lowpass",
+                    applied=True,
+                    stage=len(c.filters) + 2,
+                ),
+            ]
 
         return c
 
@@ -539,6 +573,12 @@ class PhoenixReceiverMetadata:
     def station_metadata(self) -> Station:
         """
         Station metadata from receiver configuration.
+
+        The reference frame is left at the default, geographic, with a
+        declination of zero, as the receiver metadata gives no declination.
+        The sensors are laid out to the north the field crew used, which
+        may be magnetic north; the files do not record which, so set the
+        declination before rotating a station laid out to magnetic north.
 
         Returns
         -------

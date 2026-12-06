@@ -529,9 +529,9 @@ class TestDecimatedSegmentedReader:
         # Mock filters as AppliedFilter objects with names
         mock_filters = []
         expected_filter_names = [
-            "mtu-5c_rmt03_10128_h2_10000hz_lowpass",
-            "v_to_mv",
             "coil_0_response",
+            "mv_to_v",
+            "mtu-5c_rmt03_10128_h2_10000hz_lowpass",
         ]
 
         for name in expected_filter_names:
@@ -690,9 +690,9 @@ class TestSegmentedReaderValidation:
 
         # Mock filters with correct names
         expected_filter_names = [
-            "mtu-5c_rmt03_10128_h2_10000hz_lowpass",
-            "v_to_mv",
             "coil_0_response",
+            "mv_to_v",
+            "mtu-5c_rmt03_10128_h2_10000hz_lowpass",
         ]
 
         mock_filters = []

@@ -35,6 +35,28 @@ class DecimatedContinuousReader(TSReaderBase):
     This reader handles continuous decimated time series files such as 'td_150',
     'td_30'. These files have no sub header information.
 
+    A signal shows in this stream at a different time than in the bursts
+    of the same receiver. On the software releases measured from v1.54.2
+    to v2.48.0.2 the td_150 samples lag the td_24k bursts, and under
+    v1.54.2 the td_30 samples lag the td_2400 bursts, by a delay that is
+    the same from receiver to receiver and differs between the two
+    streams. Under software v1.32.0 and v1.42.2.2 the td_150 stream is
+    dated one second earlier against the bursts than under later
+    software, so it comes out ahead of them; which of the two streams
+    carries that second is not known. The stamps are used as written in
+    every case. The delay cancels between stations recording the same
+    stream under the same software, but not against a burst stream,
+    another software release or another instrument. The files give no
+    cause for it.
+
+    Receiver software v1.54.2 stamps both streams one second low: a burst
+    it stamps at a given second was taken at the instant a receiver on
+    later software stamps one second later, and its continuous stream
+    agrees with its bursts. The readers do not correct this, so v1.54.2
+    data read one second early against a receiver on other software or
+    another instrument. This was measured on the bursts of one receiver
+    and is taken to hold for the release.
+
     Parameters
     ----------
     path : str or Path

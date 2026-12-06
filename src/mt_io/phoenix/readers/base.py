@@ -19,7 +19,11 @@ from pathlib import Path
 from typing import Any
 
 from loguru import logger
-from mt_metadata.timeseries.filters import ChannelResponse, CoefficientFilter
+from mt_metadata.timeseries.filters import (
+    ChannelResponse,
+    CoefficientFilter,
+    FrequencyResponseTableFilter,
+)
 
 from .calibrations import PhoenixCalibration
 from .config import PhoenixConfig
@@ -531,6 +535,10 @@ class TSReaderBase(Header):
         """
         Get dipole filter for electric field channels.
 
+        The dipole takes the electric field to the voltage across it, so the
+        gain is the dipole length in kilometres, from milliVolt per kilometer
+        in to milliVolt out.
+
         Returns
         -------
         CoefficientFilter or None
@@ -541,8 +549,8 @@ class TSReaderBase(Header):
         if hasattr(ch_metadata, "dipole_length"):
             dp_filter = CoefficientFilter()
             dp_filter.gain = ch_metadata.dipole_length / 1000
-            dp_filter.units_in = "milliVolt"
-            dp_filter.units_out = "milliVolt per kilometer"
+            dp_filter.units_in = "milliVolt per kilometer"
+            dp_filter.units_out = "milliVolt"
 
             # Support both newer mt_metadata API (filter_names) and older (filter.name)
             if hasattr(ch_metadata, "filter_names"):
@@ -561,40 +569,71 @@ class TSReaderBase(Header):
             return dp_filter
         return None
 
-    def get_sensor_filter(self, scal_fn: str | Path) -> Any:
+    def get_sensor_filter(
+        self, scal_fn: str | Path | PhoenixCalibration
+    ) -> FrequencyResponseTableFilter | None:
         """
-        Get sensor filter from calibration file.
+        Get the coil response from a sensor calibration file.
+
+        The table of an EMpower scal.json export is named for the coil
+        serial, ``coil_<serial>_response``, as the channel metadata names
+        it, and runs from nanoTesla to milliVolt. A file holds the table of
+        one coil, under the tag of the channel it was calibrated on, which
+        need not be this channel's.
 
         Parameters
         ----------
-        scal_fn : str or Path
-            Path to sensor calibration file
+        scal_fn : str, Path or PhoenixCalibration
+            Path to the sensor calibration file, or the file already read
 
         Returns
         -------
-        Any
-            Sensor filter object
-
-        Notes
-        -----
-        This method is not implemented yet.
+        FrequencyResponseTableFilter or None
+            The coil response, or None if the file holds no coil table
         """
-        return None
+        if isinstance(scal_fn, PhoenixCalibration):
+            sensor_cal = scal_fn
+        else:
+            sensor_cal = PhoenixCalibration(scal_fn)
+        if not sensor_cal._has_read():
+            return None
 
-    def get_v_to_mv_filter(self) -> CoefficientFilter:
+        component = self.channel_metadata.component
+        tables = {
+            channel.tag.lower(): getattr(sensor_cal, channel.tag.lower(), None)
+            for channel in sensor_cal.obj.cal_data
+        }
+        tables = {key: value for key, value in tables.items() if value is not None}
+        if not tables:
+            return None
+        coil_filter = tables.get(component, list(tables.values())[0])
+
+        sensor_id = self.channel_metadata.sensor.id
+        serial = str(sensor_cal.obj.sensor_serial)
+        if sensor_id not in [None, ""] and str(sensor_id) != serial:
+            self.logger.warning(
+                f"{sensor_cal.cal_fn.name} is the calibration of coil {serial}, "
+                f"but channel {component} records coil {sensor_id}"
+            )
+        return coil_filter
+
+    def get_mv_to_v_filter(self) -> CoefficientFilter:
         """
-        Create a filter to convert units from volts to millivolts.
+        Create a filter to convert units from millivolts to volts.
+
+        The coil and dipole stages give millivolts and the receiver records
+        volts, so this stage sits between them.
 
         Returns
         -------
         CoefficientFilter
-            Filter that converts volts to millivolts with gain of 1000
+            Filter that converts millivolts to volts with gain of 0.001
         """
         conversion = CoefficientFilter()
-        conversion.units_out = "mV"
-        conversion.units_in = "V"
-        conversion.name = "v_to_mv"
-        conversion.gain = 1e3
+        conversion.units_in = "milliVolt"
+        conversion.units_out = "Volt"
+        conversion.name = "mv_to_v"
+        conversion.gain = 1e-3
 
         return conversion
 
@@ -604,11 +643,18 @@ class TSReaderBase(Header):
         """
         Get the channel response filter.
 
+        The stages are ordered from the physical quantity to the recorded
+        volts, as mt_metadata expects: the dipole (electric) or the coil
+        (magnetic, when ``scal_fn`` is given), then ``mv_to_v``, then the
+        receiver lowpass from ``rxcal_fn``. Removing this response from a
+        channel in volts gives milliVolt per kilometer for an electric
+        channel and nanoTesla for a magnetic one with its coil.
+
         Parameters
         ----------
         rxcal_fn : str, Path or None, optional
             Path to receiver calibration file, by default None
-        scal_fn : str, Path or None, optional
+        scal_fn : str, Path, PhoenixCalibration or None, optional
             Path to sensor calibration file, by default None
 
         Returns
@@ -619,6 +665,23 @@ class TSReaderBase(Header):
         ch_metadata = self.channel_metadata.copy()
 
         filter_list = []
+
+        if ch_metadata.type in ["magnetic"] and scal_fn is not None:
+            sensor_filter = self.get_sensor_filter(scal_fn)
+            if sensor_filter is not None:
+                filter_list.append(sensor_filter)
+            else:
+                self.logger.warning(
+                    "Could not find Phoenix coil sensor calibration filter "
+                    f"for channel {ch_metadata.component}"
+                )
+
+        if ch_metadata.type in ["electric"]:
+            dipole_filter = self.get_dipole_filter()
+            if dipole_filter is not None:
+                filter_list.append(dipole_filter)
+
+        filter_list.append(self.get_mv_to_v_filter())
 
         # Check if a lowpass filter already exists in metadata
         has_lowpass = any("lowpass" in f.name for f in ch_metadata.filters)
@@ -636,22 +699,5 @@ class TSReaderBase(Header):
                         f"Using existing lowpass filter name: {existing_lowpass.name}"
                     )
                 filter_list.append(rx_filter)
-
-        filter_list.append(self.get_v_to_mv_filter())
-
-        if ch_metadata.type in ["magnetic"] and scal_fn is not None:
-            sensor_filter = self.get_sensor_filter(scal_fn)
-            if sensor_filter is not None:
-                filter_list.append(sensor_filter)
-            else:
-                self.logger.warning(
-                    "Could not find Phoenix coil sensor calibration filter "
-                    f"for channel {ch_metadata.comp}"
-                )
-
-        if ch_metadata.type in ["electric"]:
-            dipole_filter = self.get_dipole_filter()
-            if dipole_filter is not None:
-                filter_list.append(dipole_filter)
 
         return ChannelResponse(filters_list=filter_list)
